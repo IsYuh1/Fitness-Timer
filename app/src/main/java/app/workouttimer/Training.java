@@ -11,6 +11,7 @@ import java.util.UUID;
 
 final class Training {
     static final int MAX_REST = 59 * 60 + 59;
+    static final int MAX_CARDIO = 99 * 60 + 59;
     static final int MAX_SETS = 30;
     static final int MAX_MOVEMENTS = 50;
 
@@ -87,6 +88,7 @@ final class Training {
         int sets = 3;
         double weight;
         int reps = 12;
+        int cardioSeconds;
         String note = "";
         String muscle = "";
         String equipment = "";
@@ -107,6 +109,14 @@ final class Training {
             return targets.isEmpty() ? new Target(weight, reps) : targets.get(index);
         }
 
+        boolean timed() {
+            return cardioSeconds > 0;
+        }
+
+        int steps() {
+            return timed() ? 1 : sets;
+        }
+
         void resizeTargets() {
             if (targets.isEmpty()) return;
             while (targets.size() > sets) targets.remove(targets.size() - 1);
@@ -119,6 +129,7 @@ final class Training {
             put(data, "sets", sets);
             put(data, "weightKg", weight);
             put(data, "reps", reps);
+            if (timed()) put(data, "cardioSeconds", cardioSeconds);
             put(data, "note", note);
             if (!muscle.isEmpty()) put(data, "muscle", muscle);
             if (!equipment.isEmpty()) put(data, "equipment", equipment);
@@ -136,6 +147,9 @@ final class Training {
             movement.sets = bounded(data, "sets", 1, MAX_SETS);
             movement.weight = weight(data);
             movement.reps = bounded(data, "reps", 1, 999);
+            if (data.has("cardioSeconds")) {
+                movement.cardioSeconds = bounded(data, "cardioSeconds", 1, MAX_CARDIO);
+            }
             movement.note = optionalText(data, "note", 300);
             movement.muscle = optionalText(data, "muscle", 60);
             movement.equipment = optionalText(data, "equipment", 60);
@@ -213,15 +227,19 @@ final class Training {
         }
 
         void remove(int index) {
-            int edge = index > 0 ? index - 1 : index;
-            if (edge < rest.values.size()) rest.values.remove(edge);
+            rest.values.remove(index);
             movements.remove(index);
-            rest.resize(Math.max(0, movements.size() - 1));
         }
 
         void add(Movement movement) {
             movements.add(movement);
-            rest.resize(movements.size() - 1);
+            rest.resize(movements.size());
+        }
+
+        void move(int from, int to) {
+            if (from == to) return;
+            movements.add(to, movements.remove(from));
+            rest.values.add(to, rest.values.remove(from));
         }
 
         Plan appended(Plan source) {
@@ -237,9 +255,8 @@ final class Training {
             }
             Plan result = copy();
             result.rest.values.clear();
-            for (int i = 0; i < movements.size() - 1; i++) result.rest.values.add(rest.seconds(i));
-            result.rest.values.add(rest.common);
-            for (int i = 0; i < source.movements.size() - 1; i++) {
+            for (int i = 0; i < movements.size(); i++) result.rest.values.add(rest.seconds(i));
+            for (int i = 0; i < source.movements.size(); i++) {
                 result.rest.values.add(source.rest.seconds(i));
             }
             result.rest.uniform = rest.uniform
@@ -250,14 +267,26 @@ final class Training {
 
         int totalSets() {
             int sets = 0;
-            for (Movement movement : movements) sets += movement.sets;
+            for (Movement movement : movements) {
+                if (!movement.timed()) sets += movement.sets;
+            }
             return sets;
+        }
+
+        int timedCount() {
+            int count = 0;
+            for (Movement movement : movements) if (movement.timed()) count++;
+            return count;
+        }
+
+        int totalSteps() {
+            return totalSets() + timedCount();
         }
 
         int restSeconds() {
             int total = 0;
             for (Movement movement : movements) {
-                for (int i = 0; i < movement.sets - 1; i++) total += movement.rest.seconds(i);
+                for (int i = 0; i < movement.steps() - 1; i++) total += movement.rest.seconds(i);
             }
             for (int i = 0; i < movements.size() - 1; i++) total += rest.seconds(i);
             return total;
@@ -290,7 +319,13 @@ final class Training {
             for (int i = 0; i < array.length(); i++) {
                 plan.movements.add(Movement.read(array.getJSONObject(i)));
             }
-            plan.rest = Breaks.read(data.getJSONObject("rest"), Math.max(0, array.length() - 1));
+            JSONObject rest = data.getJSONObject("rest");
+            int count = rest.getJSONArray("individual").length();
+            if (count != array.length() && count != Math.max(0, array.length() - 1)) {
+                throw new JSONException("movement rests");
+            }
+            plan.rest = Breaks.read(rest, count);
+            plan.rest.resize(array.length());
             return plan;
         }
     }
@@ -303,6 +338,7 @@ final class Training {
         final long completed;
         Double rpe;
         Integer rir;
+        long cardioMillis = -1;
         int plannedRest;
         long actualRest;
         String restResult = "none";
@@ -320,6 +356,7 @@ final class Training {
             put(data, "completed", completed);
             if (rpe != null) put(data, "rpe", rpe);
             if (rir != null) put(data, "rir", rir);
+            if (cardioMillis >= 0) put(data, "cardioMillis", cardioMillis);
             put(data, "plannedRestSeconds", plannedRest);
             put(data, "actualRestMillis", actualRest);
             put(data, "restResult", restResult);
@@ -327,8 +364,15 @@ final class Training {
         }
 
         static SetEntry read(JSONObject data) throws JSONException {
-            SetEntry entry = new SetEntry(weight(data), bounded(data, "reps", 1, 999),
+            boolean timed = data.has("cardioMillis");
+            SetEntry entry = new SetEntry(weight(data), bounded(data, "reps", timed ? 0 : 1, timed ? 0 : 999),
                     data.getLong("completed"));
+            if (timed) {
+                entry.cardioMillis = data.getLong("cardioMillis");
+                if (entry.cardioMillis < 0 || entry.cardioMillis > MAX_CARDIO * 1000L) {
+                    throw new JSONException("cardioMillis");
+                }
+            }
             if (data.has("rpe")) {
                 entry.rpe = data.getDouble("rpe");
                 if (!Double.isFinite(entry.rpe) || entry.rpe < 1 || entry.rpe > 10) throw new JSONException("rpe");
@@ -346,9 +390,13 @@ final class Training {
         }
     }
 
-    static final class Rest {
+    enum TimerKind {
+        SET_REST, MOVEMENT_REST, CARDIO
+    }
+
+    static final class Timer {
         final String id;
-        final boolean betweenMovements;
+        final TimerKind kind;
         long endsElapsed;
         long endsWall;
         int boot;
@@ -356,13 +404,13 @@ final class Training {
         long usedMillis;
         long remainingAtStart;
 
-        Rest(boolean betweenMovements) {
-            this(UUID.randomUUID().toString(), betweenMovements);
+        Timer(TimerKind kind) {
+            this(UUID.randomUUID().toString(), kind);
         }
 
-        private Rest(String id, boolean betweenMovements) {
+        private Timer(String id, TimerKind kind) {
             this.id = id;
-            this.betweenMovements = betweenMovements;
+            this.kind = kind;
         }
 
         void start(long duration, long elapsed, long wall, int bootCount) {
@@ -387,7 +435,7 @@ final class Training {
         JSONObject json() {
             JSONObject data = new JSONObject();
             put(data, "id", id);
-            put(data, "betweenMovements", betweenMovements);
+            put(data, "betweenMovements", kind == TimerKind.MOVEMENT_REST);
             put(data, "endsElapsed", endsElapsed);
             put(data, "endsWall", endsWall);
             put(data, "boot", boot);
@@ -397,19 +445,23 @@ final class Training {
             return data;
         }
 
-        static Rest read(JSONObject data) throws JSONException {
-            Rest rest = new Rest(name(data, "id"), data.getBoolean("betweenMovements"));
-            rest.endsElapsed = data.getLong("endsElapsed");
-            rest.endsWall = data.getLong("endsWall");
-            rest.boot = data.getInt("boot");
-            rest.paused = data.getLong("pausedMillis");
-            rest.usedMillis = data.getLong("usedMillis");
-            rest.remainingAtStart = data.getLong("remainingAtStart");
-            if (rest.remainingAtStart <= 0 || rest.remainingAtStart > MAX_REST * 1000L
-                    || rest.paused < 0 || rest.paused > MAX_REST * 1000L || rest.usedMillis < 0) {
-                throw new JSONException("rest");
+        static Timer read(JSONObject data, boolean cardio) throws JSONException {
+            TimerKind kind = cardio ? TimerKind.CARDIO : data.getBoolean("betweenMovements")
+                    ? TimerKind.MOVEMENT_REST : TimerKind.SET_REST;
+            Timer timer = new Timer(name(data, "id"), kind);
+            timer.endsElapsed = data.getLong("endsElapsed");
+            timer.endsWall = data.getLong("endsWall");
+            timer.boot = data.getInt("boot");
+            timer.paused = data.getLong("pausedMillis");
+            timer.usedMillis = data.getLong("usedMillis");
+            timer.remainingAtStart = data.getLong("remainingAtStart");
+            long max = (cardio ? MAX_CARDIO : MAX_REST) * 1000L;
+            if (timer.remainingAtStart <= 0 || timer.remainingAtStart > max
+                    || timer.paused < 0 || timer.paused > max || timer.usedMillis < 0
+                    || (cardio && timer.usedMillis > max)) {
+                throw new JSONException("timer");
             }
-            return rest;
+            return timer;
         }
     }
 
@@ -417,64 +469,112 @@ final class Training {
         final Plan plan;
         final long started;
         final ArrayList<SetEntry> entries = new ArrayList<>();
+        private final ArrayList<Integer> order = new ArrayList<>();
         long ended;
         String note = "";
-        Rest rest;
+        Timer timer;
 
         Workout(Plan plan, long started) {
             this.plan = plan;
             this.started = started;
         }
 
-        Position position(int setIndex) {
-            for (int i = 0; i < plan.movements.size(); i++) {
-                int sets = plan.movements.get(i).sets;
-                if (setIndex < sets) return new Position(i, setIndex);
-                setIndex -= sets;
+        Position position(int stepIndex) {
+            for (int movement : order) {
+                int steps = plan.movements.get(movement).steps();
+                if (stepIndex < steps) return new Position(movement, stepIndex);
+                stepIndex -= steps;
             }
             return null;
+        }
+
+        Position current() {
+            return position(entries.size());
+        }
+
+        boolean finished() {
+            return entries.size() == plan.totalSteps();
+        }
+
+        int completedMovements() {
+            return order.size() - (current() == null ? 0 : 1);
+        }
+
+        ArrayList<Integer> availableMovements() {
+            ArrayList<Integer> available = new ArrayList<>();
+            for (int i = 0; i < plan.movements.size(); i++) {
+                if (!order.contains(i)) available.add(i);
+            }
+            return available;
         }
 
         SetEntry last() {
             return entries.isEmpty() ? null : entries.get(entries.size() - 1);
         }
 
-        void complete(double weight, int reps, long elapsed, long wall, int boot) {
-            complete(weight, reps, null, null, elapsed, wall, boot);
+        boolean choose(int movement, long elapsed, long wall, int boot) {
+            if (ended != 0 || timer != null || current() != null || movement < 0
+                    || movement >= plan.movements.size() || order.contains(movement)) return false;
+            order.add(movement);
+            startCardio(elapsed, wall, boot);
+            return true;
+        }
+
+        void startCardio(long elapsed, long wall, int boot) {
+            Position current = current();
+            if (timer != null || current == null || ended != 0) return;
+            Movement movement = plan.movements.get(current.movement());
+            if (movement.timed()) {
+                timer = new Timer(TimerKind.CARDIO);
+                timer.start(movement.cardioSeconds * 1000L, elapsed, wall, boot);
+            }
         }
 
         void complete(double weight, int reps, Double rpe, Integer rir, long elapsed, long wall, int boot) {
-            Position current = position(entries.size());
-            if (rest != null || current == null || ended != 0) return;
+            Position current = current();
+            if (timer != null || current == null || ended != 0
+                    || plan.movements.get(current.movement()).timed()) return;
             SetEntry entry = new SetEntry(weight, reps, wall);
             entry.rpe = rpe;
             entry.rir = rir;
+            record(current, entry, elapsed, wall, boot);
+        }
+
+        void completeCardio(long remaining, long elapsed, long wall, int boot) {
+            if (timer == null || timer.kind != TimerKind.CARDIO) return;
+            Position current = current();
+            timer.account(remaining);
+            SetEntry entry = new SetEntry(0, 0, wall);
+            entry.cardioMillis = Math.min(timer.usedMillis,
+                    plan.movements.get(current.movement()).cardioSeconds * 1000L);
+            timer = null;
+            record(current, entry, elapsed, wall, boot);
+        }
+
+        private void record(Position current, SetEntry entry, long elapsed, long wall, int boot) {
             entries.add(entry);
-            Position next = position(entries.size());
-            if (next == null) return;
-            boolean between = current.movement() != next.movement();
-            int duration = between ? plan.rest.seconds(current.movement())
+            if (finished()) return;
+            boolean between = current() == null;
+            entry.plannedRest = between ? plan.rest.seconds(current.movement())
                     : plan.movements.get(current.movement()).rest.seconds(current.set());
-            last().plannedRest = duration;
-            if (duration > 0) {
-                rest = new Rest(between);
-                rest.start(duration * 1000L, elapsed, wall, boot);
-                last().restResult = "running";
+            if (entry.plannedRest > 0) {
+                timer = new Timer(between ? TimerKind.MOVEMENT_REST : TimerKind.SET_REST);
+                timer.start(entry.plannedRest * 1000L, elapsed, wall, boot);
+                entry.restResult = "running";
             }
         }
 
         Plan repeatPlan() {
             Plan repeated = plan.copy();
-            int current = -1;
             for (int i = 0; i < entries.size(); i++) {
                 Position position = position(i);
                 Movement movement = repeated.movements.get(position.movement());
-                if (current != position.movement() && movement.targets.isEmpty()) {
+                if (movement.timed()) continue;
+                if (movement.targets.isEmpty()) {
                     for (int set = 0; set < movement.sets; set++) {
                         movement.targets.add(new Target(movement.weight, movement.reps));
                     }
                 }
-                current = position.movement();
                 SetEntry entry = entries.get(i);
                 movement.targets.set(position.set(), new Target(entry.weight, entry.reps));
             }
@@ -482,16 +582,18 @@ final class Training {
         }
 
         void endRest(long remaining, boolean skipped) {
-            if (rest == null) return;
-            rest.account(remaining);
-            last().actualRest = rest.usedMillis;
+            if (timer == null || timer.kind == TimerKind.CARDIO) return;
+            timer.account(remaining);
+            last().actualRest = timer.usedMillis;
             last().restResult = skipped ? "skipped" : "done";
-            rest = null;
+            timer = null;
         }
 
         void undo() {
-            if (entries.isEmpty()) return;
-            rest = null;
+            if (entries.isEmpty() || (timer != null && timer.kind == TimerKind.CARDIO)) return;
+            int previous = position(entries.size() - 1).movement();
+            if (order.get(order.size() - 1) != previous) order.remove(order.size() - 1);
+            timer = null;
             entries.remove(entries.size() - 1);
         }
 
@@ -501,35 +603,76 @@ final class Training {
             put(data, "started", started);
             put(data, "ended", ended);
             if (!note.isEmpty()) put(data, "note", note);
+            put(data, "order", new JSONArray(order));
             JSONArray sets = new JSONArray();
             for (SetEntry entry : entries) sets.put(entry.json());
             put(data, "entries", sets);
-            if (rest != null) put(data, "rest", rest.json());
+            if (timer != null) {
+                put(data, timer.kind == TimerKind.CARDIO ? "cardio" : "rest", timer.json());
+            }
             return data;
         }
 
+        private void readOrder(JSONObject data, int completed) throws JSONException {
+            int steps = 0;
+            if (!data.has("order")) {
+                // Older workouts completed movements in plan order.
+                for (int i = 0; i < plan.movements.size() && steps < completed; i++) {
+                    order.add(i);
+                    steps += plan.movements.get(i).steps();
+                }
+            } else {
+                JSONArray savedOrder = data.getJSONArray("order");
+                for (int i = 0; i < savedOrder.length(); i++) {
+                    int movement = savedOrder.getInt(i);
+                    if (movement < 0 || movement >= plan.movements.size()
+                            || order.contains(movement) || steps > completed) {
+                        throw new JSONException("movement order");
+                    }
+                    order.add(movement);
+                    steps += plan.movements.get(movement).steps();
+                }
+            }
+            if (steps < completed) throw new JSONException("unfinished movement order");
+        }
+
         static Workout read(JSONObject data) throws JSONException {
-            Workout workout = new Workout(Plan.read(data.getJSONObject("plan")),
-                    data.getLong("started"));
+            Workout workout = new Workout(Plan.read(data.getJSONObject("plan")), data.getLong("started"));
             workout.ended = data.getLong("ended");
             workout.note = optionalText(data, "note", 500);
             JSONArray sets = data.getJSONArray("entries");
             if (workout.started <= 0 || workout.plan.movements.isEmpty()
-                    || sets.length() > workout.plan.totalSets()
+                    || sets.length() > workout.plan.totalSteps()
                     || (workout.ended != 0 && sets.length() == 0)) {
                 throw new JSONException("workout");
             }
+            workout.readOrder(data, sets.length());
             for (int i = 0; i < sets.length(); i++) {
-                workout.entries.add(SetEntry.read(sets.getJSONObject(i)));
-            }
-            if (data.has("rest")) {
-                if (workout.ended != 0 || sets.length() == 0 || workout.position(sets.length()) == null) {
-                    throw new JSONException("active rest");
+                SetEntry entry = SetEntry.read(sets.getJSONObject(i));
+                Movement movement = workout.plan.movements.get(workout.position(i).movement());
+                if (movement.timed() != (entry.cardioMillis >= 0)
+                        || (movement.timed() && entry.cardioMillis > movement.cardioSeconds * 1000L)) {
+                    throw new JSONException("entry movement type");
                 }
-                workout.rest = Rest.read(data.getJSONObject("rest"));
+                workout.entries.add(entry);
+            }
+            if (data.has("rest") || data.has("cardio")) {
+                boolean cardio = data.has("cardio");
+                Position current = workout.current();
+                if (workout.ended != 0 || (cardio && data.has("rest"))
+                        || (cardio && (current == null
+                        || !workout.plan.movements.get(current.movement()).timed()))
+                        || (!cardio && (sets.length() == 0 || workout.finished()))) {
+                    throw new JSONException("active timer");
+                }
+                workout.timer = Timer.read(data.getJSONObject(cardio ? "cardio" : "rest"), cardio);
+                if (workout.timer.kind == TimerKind.SET_REST && current == null) {
+                    throw new JSONException("set rest without a selected movement");
+                }
             }
             for (int i = 0; i < sets.length(); i++) {
-                boolean shouldRun = workout.rest != null && i == sets.length() - 1;
+                boolean shouldRun = workout.timer != null && workout.timer.kind != TimerKind.CARDIO
+                        && i == sets.length() - 1;
                 if (workout.entries.get(i).restResult.equals("running") != shouldRun) {
                     throw new JSONException("active rest state");
                 }

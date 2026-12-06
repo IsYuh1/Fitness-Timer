@@ -20,6 +20,9 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
 
+import app.workouttimer.Training.Timer;
+import app.workouttimer.Training.TimerKind;
+
 import java.io.IOException;
 import java.util.Locale;
 
@@ -37,7 +40,7 @@ public final class RestService extends Service {
 
     static void refresh(Context context) {
         Intent intent = new Intent(context, RestService.class);
-        if (WorkoutStore.get(context).rest() == null) {
+        if (WorkoutStore.get(context).timer() == null) {
             context.stopService(intent);
         } else {
             context.startForegroundService(intent);
@@ -49,7 +52,7 @@ public final class RestService extends Service {
         store = WorkoutStore.get(this);
         notifications = getSystemService(NotificationManager.class);
         notifications.createNotificationChannel(new NotificationChannel(TIMER_CHANNEL,
-                "间歇倒计时", NotificationManager.IMPORTANCE_LOW));
+                "训练倒计时", NotificationManager.IMPORTANCE_LOW));
         wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
                 getPackageName() + ":rest");
         wake.setReferenceCounted(false);
@@ -57,13 +60,12 @@ public final class RestService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (!foreground) {
-            Training.Rest rest = store.rest();
-            startForeground(COUNTDOWN_ID, notification(rest));
+            startForeground(COUNTDOWN_ID, notification(store.timer()));
             foreground = true;
         }
         if (intent != null && intent.getData() != null && intent.getAction() != null) {
             try {
-                store.controlRest(intent.getData().getLastPathSegment(), intent.getAction());
+                store.controlTimer(intent.getData().getLastPathSegment(), intent.getAction());
             } catch (IOException e) {
                 Log.e("RestService", "Saving timer action failed", e);
             }
@@ -74,36 +76,36 @@ public final class RestService extends Service {
     private boolean update() {
         handler.removeCallbacks(deadline);
         if (wake.isHeld()) wake.release();
-        Training.Rest rest = store.rest();
-        if (rest == null) {
+        Timer timer = store.timer();
+        if (timer == null) {
             stopForeground(STOP_FOREGROUND_REMOVE);
             foreground = false;
             stopSelf();
             return false;
         }
-        if (rest.paused > 0) {
-            startForeground(COUNTDOWN_ID, notification(rest));
+        if (timer.paused > 0) {
+            startForeground(COUNTDOWN_ID, notification(timer));
             return true;
         }
-        long remaining = store.remaining(rest);
+        long remaining = store.remaining(timer);
         if (remaining == 0) {
             atDeadline();
-            return store.rest() != null;
+            return store.timer() != null;
         }
-        startForeground(COUNTDOWN_ID, notification(rest));
+        startForeground(COUNTDOWN_ID, notification(timer));
         wake.acquire(remaining + 10_000);
         handler.postDelayed(deadline, remaining);
         return true;
     }
 
     private void atDeadline() {
-        Training.Rest rest = store.rest();
-        if (rest == null || rest.paused > 0 || store.remaining(rest) > 0) {
+        Timer timer = store.timer();
+        if (timer == null || timer.paused > 0 || store.remaining(timer) > 0) {
             update();
             return;
         }
         try {
-            if (store.controlRest(rest.id, "expire")) alert(rest.betweenMovements);
+            if (store.controlTimer(timer.id, "expire")) alert(timer.kind);
         } catch (IOException e) {
             Log.e("RestService", "Saving timer finish failed", e);
             handler.postDelayed(deadline, 3000);
@@ -112,7 +114,7 @@ public final class RestService extends Service {
         update();
     }
 
-    private Notification notification(Training.Rest rest) {
+    private Notification notification(Timer timer) {
         Notification.Builder builder = new Notification.Builder(this, TIMER_CHANNEL)
                 .setSmallIcon(R.drawable.ic_workout)
                 .setContentIntent(openApp())
@@ -124,21 +126,25 @@ public final class RestService extends Service {
         if (Build.VERSION.SDK_INT >= 31) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
-        if (rest == null) return builder.build();
+        if (timer == null) return builder.build();
         Training.Workout workout = store.state.active;
-        Training.Position next = workout.position(workout.entries.size());
-        String movement = workout.plan.movements.get(next.movement()).name;
-        long remaining = store.remaining(rest);
-        builder.setContentTitle(rest.betweenMovements ? "动作间歇" : "组间休息")
-                .setContentText(rest.paused > 0 ? "已暂停 · " + format(remaining)
-                        : "接下来 · " + movement + " 第 " + (next.set() + 1) + " 组")
-                .addAction(new Notification.Action.Builder(null, rest.paused > 0 ? "继续" : "暂停",
-                        action(rest, "toggle")).build())
-                .addAction(new Notification.Action.Builder(null, "＋15 秒",
-                        action(rest, "extend")).build())
-                .addAction(new Notification.Action.Builder(null, "跳过",
-                        action(rest, "skip")).build());
-        if (rest.paused == 0 && remaining > 0) {
+        Training.Position current = workout.current();
+        long remaining = store.remaining(timer);
+        String detail = switch (timer.kind) {
+            case CARDIO -> workout.plan.movements.get(current.movement()).name;
+            case MOVEMENT_REST -> "休息结束后选择下一项动作";
+            case SET_REST -> workout.plan.movements.get(current.movement()).name
+                    + " · 第 " + (current.set() + 1) + " 组";
+        };
+        builder.setContentTitle(title(timer.kind))
+                .setContentText(timer.paused > 0 ? "已暂停 · " + format(remaining) + " · " + detail : detail)
+                .addAction(new Notification.Action.Builder(null, timer.paused > 0 ? "继续" : "暂停",
+                        action(timer, "toggle")).build());
+        if (timer.kind != TimerKind.CARDIO) {
+            builder.addAction(new Notification.Action.Builder(null, "＋15 秒", action(timer, "extend")).build())
+                    .addAction(new Notification.Action.Builder(null, "跳过", action(timer, "skip")).build());
+        }
+        if (timer.paused == 0 && remaining > 0) {
             builder.setWhen(System.currentTimeMillis() + remaining)
                     .setShowWhen(true)
                     .setUsesChronometer(true)
@@ -159,18 +165,18 @@ public final class RestService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
-    private PendingIntent action(Training.Rest rest, String action) {
+    private PendingIntent action(Timer timer, String action) {
         Intent intent = new Intent(this, RestService.class).setAction(action)
                 .setData(new Uri.Builder().scheme("workouttimer").authority(action)
-                        .appendPath(rest.id).build());
+                        .appendPath(timer.id).build());
         return PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE);
     }
 
-    private void alert(boolean betweenMovements) {
+    private void alert(TimerKind kind) {
         if (!notifications.areNotificationsEnabled() || (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED)) {
-            if (store.restAlert != null) store.restAlert.run();
+            if (store.timerAlert != null) store.timerAlert.accept(kind);
             return;
         }
         boolean vibrate = store.state.vibrate;
@@ -179,7 +185,7 @@ public final class RestService extends Service {
         String channelId = "rest_complete_" + (vibrate ? "v" : "0") + (sound ? "s" : "0")
                 + (sound && !tone.equals("system") ? "_" + tone : "");
         NotificationChannel channel = new NotificationChannel(channelId,
-                "间歇结束 · " + (vibrate ? "震动" : "") + (vibrate && sound ? "＋" : "")
+                "计时结束 · " + (vibrate ? "震动" : "") + (vibrate && sound ? "＋" : "")
                         + (sound ? toneLabel(tone) : "")
                         + (!vibrate && !sound ? "静音" : ""), NotificationManager.IMPORTANCE_DEFAULT);
         channel.enableVibration(vibrate);
@@ -189,17 +195,33 @@ public final class RestService extends Service {
         notifications.createNotificationChannel(channel);
         NotificationChannel active = notifications.getNotificationChannel(channelId);
         if (active == null || active.getImportance() == NotificationManager.IMPORTANCE_NONE) {
-            if (store.restAlert != null) store.restAlert.run();
+            if (store.timerAlert != null) store.timerAlert.accept(kind);
             return;
         }
         notifications.notify(ALERT_ID, new Notification.Builder(this, channelId)
                 .setSmallIcon(R.drawable.ic_workout)
-                .setContentTitle(betweenMovements ? "动作间歇结束" : "组间休息结束")
-                .setContentText("可以开始下一组")
+                .setContentTitle(title(kind) + "结束")
+                .setContentText(finishedMessage(kind))
                 .setContentIntent(openApp())
                 .setAutoCancel(true)
                 .setTimeoutAfter(30_000)
                 .build());
+    }
+
+    static String title(TimerKind kind) {
+        return switch (kind) {
+            case CARDIO -> "有氧计时";
+            case SET_REST -> "组间休息";
+            case MOVEMENT_REST -> "动作间歇";
+        };
+    }
+
+    static String finishedMessage(TimerKind kind) {
+        return switch (kind) {
+            case CARDIO -> "有氧训练已记录";
+            case SET_REST -> "可以开始下一组";
+            case MOVEMENT_REST -> "可以选择下一项动作";
+        };
     }
 
     private Uri soundUri(String tone) {

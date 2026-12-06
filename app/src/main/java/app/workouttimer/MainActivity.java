@@ -3,6 +3,7 @@ package app.workouttimer;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DatePickerDialog;
 import android.app.NotificationManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -45,6 +46,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -63,6 +65,9 @@ public final class MainActivity extends Activity {
     private static final int CSV = 110;
     private static final int BACKUP = 111;
     private static final int IMPORT = 112;
+    private static final int CSV_RANGE = 113;
+    private static final int CSV_SESSION = 114;
+    private static final int CSV_PRESET = 115;
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("yyyy年M月d日", Locale.CHINA);
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm", Locale.CHINA);
 
@@ -71,10 +76,11 @@ public final class MainActivity extends Activity {
     private WorkoutStore store;
     private LinearLayout root;
     private LinearLayout body;
-    private LinearLayout nav;
+    private BottomNavigation nav;
     private ScrollView scroll;
     private TextView title;
     private TextView clock;
+    private TextView elapsedTime;
     private Button back;
     private int tab;
     private Training.Plan presetEdit;
@@ -83,11 +89,19 @@ public final class MainActivity extends Activity {
     private boolean resetScroll;
     private boolean timerStartFailed;
     private OnBackInvokedCallback backCallback;
+    private String exportFrom;
+    private String exportThrough;
+    private int exportIndex = -1;
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         store = WorkoutStore.get(this);
         tab = saved == null ? 0 : saved.getInt("tab");
+        if (saved != null) {
+            exportFrom = saved.getString("exportFrom");
+            exportThrough = saved.getString("exportThrough");
+            exportIndex = saved.getInt("exportIndex", -1);
+        }
         buildShell();
         render();
     }
@@ -95,6 +109,7 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         store.listener = this::render;
+        store.restAlert = this::showRestComplete;
         render();
     }
 
@@ -105,6 +120,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         store.listener = null;
+        store.restAlert = null;
         handler.removeCallbacks(tick);
         super.onStop();
     }
@@ -117,6 +133,9 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putInt("tab", tab);
+        out.putString("exportFrom", exportFrom);
+        out.putString("exportThrough", exportThrough);
+        out.putInt("exportIndex", exportIndex);
     }
 
     @Override protected void onDestroy() {
@@ -181,9 +200,7 @@ public final class MainActivity extends Activity {
         View divider = new View(this);
         divider.setBackgroundColor(LINE);
         root.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
-        nav = row();
-        nav.setPadding(dp(8), dp(4), dp(8), dp(6));
-        nav.setBackgroundColor(0xff181f18);
+        nav = new BottomNavigation(this, this::navigate);
         root.addView(nav, new LinearLayout.LayoutParams(-1, -2));
     }
 
@@ -191,6 +208,7 @@ public final class MainActivity extends Activity {
         int previousScroll = resetScroll ? 0 : scroll.getScrollY();
         resetScroll = false;
         clock = null;
+        elapsedTime = null;
         body.removeAllViews();
         String[] tabs = {"今日训练", "预设训练", "历史训练", "导出数据"};
         title.setText(presetEdit != null ? (presetIndex < 0 ? "新建预设" : "编辑预设")
@@ -206,28 +224,7 @@ public final class MainActivity extends Activity {
                 backCallback = null;
             }
         }
-        nav.removeAllViews();
-        for (int i = 0; i < tabs.length; i++) {
-            int selectedTab = i;
-            LinearLayout item = column();
-            item.setGravity(Gravity.CENTER);
-            item.setPadding(dp(2), dp(6), dp(2), dp(5));
-            item.setMinimumHeight(dp(58));
-            item.setSelected(tab == i);
-            item.setContentDescription(tabs[i]);
-            item.setClickable(true);
-            item.setFocusable(true);
-            item.setBackground(touch(tab == i ? RAISED : Color.TRANSPARENT, 17));
-            item.setOnClickListener(v -> navigate(selectedTab));
-            TabIcon icon = new TabIcon(this, i, tab == i ? ACCENT : MUTED);
-            item.addView(icon, new LinearLayout.LayoutParams(dp(23), dp(23)));
-            TextView label = text(tabs[i], 11, tab == i ? ACCENT : MUTED, tab == i);
-            label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            place(item, label, 4);
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -1, 1);
-            params.setMargins(dp(2), 0, dp(2), 0);
-            nav.addView(item, params);
-        }
+        nav.select(tab);
         if (store.state.keepScreenOn && tab == 0 && store.state.active != null) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
@@ -277,9 +274,18 @@ public final class MainActivity extends Activity {
                 : count(plan.movements.size(), plan.totalSets()) + " · 计划休息 " + duration(plan.restSeconds());
         place(hero, text(summary, 14, MUTED, false), 8);
         if (!plan.movements.isEmpty()) {
-            place(hero, button("开始训练", true, () -> startWorkout(plan)), 14);
+            place(hero, button("开始训练", true, () -> startWorkout(plan, false)), 14);
+        }
+        if (!store.state.history.isEmpty()) {
+            place(hero, button("复制上次训练", false,
+                    () -> useToday(store.state.history.get(0).repeatPlan(), false)), 8);
         }
         planRows(plan, true);
+        if (!plan.movements.isEmpty()) {
+            place(body, button("新建空白训练", false, () -> confirm("清空今日动作计划？",
+                    "你可以从空白计划添加动作。", "新建空白训练",
+                    () -> change(() -> store.state.draft = store.state.newPlan("自由训练")))), 8);
+        }
     }
 
     private void planRows(Training.Plan plan, boolean persist) {
@@ -295,11 +301,13 @@ public final class MainActivity extends Activity {
             Training.Movement movement = plan.movements.get(i);
             LinearLayout item = card(body, PANEL, 9);
             place(item, text(movement.name, 18, TEXT, true), 0);
-            String details = movement.sets + " 组 · " + weightLabel(movement.weight) + " × " + movement.reps + " 次";
+            String details = movement.sets + " 组 · " + (movement.targets.isEmpty()
+                    ? weightLabel(movement.weight) + " × " + movement.reps + " 次" : "分组目标");
             if (movement.sets > 1) {
                 details += movement.rest.uniform ? " · " + duration(movement.rest.common) + " 休息" : " · 自定义休息";
             }
             place(item, text(details, 13, MUTED, false), 5);
+            movementDetails(item, movement);
             actions(item, "编辑", () -> editMovement(plan, index, persist), "更多",
                     () -> movementMenu(plan, index, persist));
         }
@@ -321,11 +329,13 @@ public final class MainActivity extends Activity {
         LinearLayout header = card(body, PANEL, 2);
         place(header, text(active.plan.name, 16, TEXT, true), 0);
         place(header, text("已完成 " + done + " / " + active.plan.totalSets() + " 组", 13, MUTED, false), 5);
+        elapsedTime = text("", 13, MUTED, false);
+        place(header, elapsedTime, 4);
         Training.Rest rest = active.rest;
         LinearLayout hero = card(body, RAISED, 12);
         if (position == null) {
             place(hero, text("计划组数已完成", 24, TEXT, true), 0);
-            place(hero, button("保存训练记录", true, () -> finishWorkout(active)), 14);
+            place(hero, button("保存训练记录", true, () -> finishDialog(active)), 14);
         } else {
             Training.Movement movement = active.plan.movements.get(position.movement());
             if (rest != null) {
@@ -343,23 +353,39 @@ public final class MainActivity extends Activity {
                 place(hero, text("第 " + (position.set() + 1) + " / " + movement.sets + " 组",
                         14, ACCENT, true), 0);
                 place(hero, text(movement.name, 26, TEXT, true), 6);
+                movementDetails(hero, movement);
                 if (!movement.note.isEmpty()) place(hero, text(movement.note, 14, MUTED, false), 6);
                 Training.SetEntry prior = position.set() > 0 ? active.last() : null;
-                EditText weight = input(number(prior == null ? movement.weight : prior.weight),
+                Training.Target target = movement.target(position.set());
+                double initialWeight = movement.targets.isEmpty() && prior != null ? prior.weight : target.weight();
+                int initialReps = movement.targets.isEmpty() && prior != null ? prior.reps : target.reps();
+                EditText weight = input(store.state.weightUnit.format(initialWeight),
                         InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL, 10);
-                EditText reps = input(Integer.toString(prior == null ? movement.reps : prior.reps),
+                EditText reps = input(Integer.toString(initialReps),
                         InputType.TYPE_CLASS_NUMBER, 3);
-                inputPair(hero, "重量（kg）", weight, "次数", reps);
+                inputPair(hero, weightCaption("重量"), weight, "次数", reps);
+                LinearLayout effort = column();
+                EditText rpe = input("", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL, 4);
+                EditText rir = input("", InputType.TYPE_CLASS_NUMBER, 2);
+                rpe.setHint("1–10");
+                rir.setHint("0–30");
+                inputPair(effort, "RPE", rpe, "RIR", rir);
+                effort.setVisibility(View.GONE);
+                place(hero, button("填写 RPE / RIR（选填）", false, () -> effort.setVisibility(
+                        effort.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE)), 8);
+                place(hero, effort, 0);
                 place(hero, button("完成当前组", true, () -> {
                     try {
-                        double value = weightValue(weight);
+                        double value = weightValue(weight, initialWeight);
                         int times = repValue(reps);
+                        Double effortRpe = rpeValue(rpe);
+                        Integer effortRir = rirValue(rir);
                         closeKeyboard(weight);
-                        if (run(() -> store.complete(value, times))) {
+                        if (run(() -> store.complete(value, times, effortRpe, effortRir))) {
                             syncTimer();
                         }
                     } catch (NumberFormatException e) {
-                        toast("重量须为 0–9999 kg，次数须为 1–999。");
+                        toast("请检查重量、次数和用力程度的数值。");
                     }
                 }), 13);
             }
@@ -372,16 +398,22 @@ public final class MainActivity extends Activity {
         }
         if (position != null) {
             place(body, button(done > 0 ? "提前结束并保存" : "退出训练", false,
-                    () -> confirm(done > 0 ? "提前结束训练？" : "退出本次训练？",
-                            done > 0 ? "已完成的组会保存到历史训练。" : "动作计划仍会保留在今日训练。",
-                            done > 0 ? "结束并保存" : "退出", () -> finishWorkout(active))), 8);
+                    () -> {
+                        if (done > 0) finishDialog(active);
+                        else confirm("退出本次训练？", "动作计划仍会保留在今日训练。",
+                                "退出", () -> finishWorkout(active, ""));
+                    }), 8);
         }
     }
 
-    private void startWorkout(Training.Plan plan) {
-        if (plan.movements.isEmpty()) return;
+    private void startWorkout(Training.Plan plan, boolean replaceDraft) {
+        if (plan.movements.isEmpty() || store.state.active != null) return;
         resetScroll = true;
-        if (change(() -> store.state.active = new Training.Workout(plan.copy(), System.currentTimeMillis()))) {
+        if (change(() -> {
+            if (replaceDraft) store.state.draft = plan;
+            store.state.active = new Training.Workout(plan.copy(), System.currentTimeMillis());
+        })) {
+            if (tab != 0) switchTab(0);
             if (Build.VERSION.SDK_INT >= 33
                     && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
@@ -390,7 +422,18 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void finishWorkout(Training.Workout active) {
+    private void finishDialog(Training.Workout active) {
+        boolean early = active.position(active.entries.size()) != null;
+        LinearLayout form = column();
+        place(form, text("将保存 " + active.entries.size() + " 组训练记录。", 14, MUTED, false), 0);
+        EditText note = input(active.note, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, 500);
+        note.setMaxLines(5);
+        labeled(form, "训练备注（选填）", note, 10);
+        submitDialog(early ? "提前结束训练" : "保存训练记录", form, early ? "结束并保存" : "保存",
+                () -> finishWorkout(active, note.getText().toString().trim()));
+    }
+
+    private boolean finishWorkout(Training.Workout active, String note) {
         resetScroll = true;
         if (change(() -> {
             if (!active.entries.isEmpty()) {
@@ -399,26 +442,40 @@ public final class MainActivity extends Activity {
                     active.endRest(left, left > 0);
                 }
                 active.ended = System.currentTimeMillis();
+                active.note = note;
                 store.state.history.add(0, active);
             }
             store.state.active = null;
         })) {
             syncTimer();
             if (!active.entries.isEmpty()) toast("训练记录已保存");
+            return true;
         }
+        return false;
     }
 
     private void updateClock() {
         handler.removeCallbacks(tick);
+        if (elapsedTime != null && store.state.active != null) {
+            long elapsed = Math.max(0, System.currentTimeMillis() - store.state.active.started);
+            elapsedTime.setText("已训练 " + duration(elapsed / 1000));
+        }
         Training.Rest rest = store.rest();
-        if (clock == null || rest == null) return;
+        if (clock == null || rest == null) {
+            if (elapsedTime != null) handler.postDelayed(tick, 1000);
+            return;
+        }
         long remaining = store.remaining(rest);
         clock.setText(RestService.format(remaining));
         if (timerStartFailed && rest.paused == 0 && remaining == 0) {
-            run(() -> store.controlRest(rest.id, "expire"));
+            if (run(() -> store.controlRest(rest.id, "expire"))) showRestComplete();
             return;
         }
-        if (rest.paused == 0) handler.postDelayed(tick, remaining == 0 ? 250 : remaining % 1000 + 40);
+        handler.postDelayed(tick, rest.paused > 0 ? 1000 : remaining == 0 ? 250 : remaining % 1000 + 40);
+    }
+
+    private void showRestComplete() {
+        toast("休息结束，可以开始下一组");
     }
 
     private void restAction(String action) {
@@ -459,20 +516,36 @@ public final class MainActivity extends Activity {
             LinearLayout item = card(body, PANEL, 12);
             place(item, text(plan.name, 20, TEXT, true), 0);
             place(item, text(count(plan.movements.size(), plan.totalSets()), 14, MUTED, false), 5);
-            actions(item, "载入今日训练", () -> loadPreset(plan), "管理",
-                    () -> new AlertDialog.Builder(this).setTitle(plan.name)
-                            .setItems(new String[]{"编辑", "复制为新预设", "删除"}, (d, which) -> {
-                                if (which == 0) openPreset(index);
-                                if (which == 1) savePreset(plan);
-                                if (which == 2) confirm("删除预设？", plan.name, "删除",
-                                        () -> change(() -> store.state.presets.remove(index)));
-                            }).show());
+            place(item, button("开始训练", true, () -> usePreset(plan, true)), 10);
+            actions(item, "载入今日训练", () -> usePreset(plan, false), "管理", () -> presetMenu(index));
         }
+    }
+
+    private void presetMenu(int index) {
+        Training.Plan plan = store.state.presets.get(index);
+        ArrayList<String> labels = new ArrayList<>(java.util.Arrays.asList("编辑", "复制为新预设", "导出预设 CSV"));
+        ArrayList<Runnable> actions = new ArrayList<>();
+        actions.add(() -> openPreset(index));
+        actions.add(() -> saveNewPreset(plan));
+        actions.add(() -> exportPreset(index));
+        if (index > 0) {
+            labels.add("上移");
+            actions.add(() -> change(() -> java.util.Collections.swap(store.state.presets, index, index - 1)));
+        }
+        if (index + 1 < store.state.presets.size()) {
+            labels.add("下移");
+            actions.add(() -> change(() -> java.util.Collections.swap(store.state.presets, index, index + 1)));
+        }
+        labels.add("删除");
+        actions.add(() -> confirm("删除预设？", plan.name, "删除",
+                () -> change(() -> store.state.presets.remove(index))));
+        new AlertDialog.Builder(this).setTitle(plan.name).setItems(labels.toArray(new String[0]),
+                (d, which) -> actions.get(which).run()).show();
     }
 
     private void openPreset(int index) {
         presetIndex = index;
-        presetEdit = index < 0 ? new Training.Plan("新训练计划") : store.state.presets.get(index).copy();
+        presetEdit = index < 0 ? store.state.newPlan("新训练计划") : store.state.presets.get(index).copy();
         resetScroll = true;
         render();
     }
@@ -496,24 +569,89 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void loadPreset(Training.Plan plan) {
+    private void usePreset(Training.Plan plan, boolean start) {
+        Training.Plan copy = plan.copy();
+        copy.sourcePreset = plan.name;
+        useToday(copy, start);
+    }
+
+    private void useToday(Training.Plan plan, boolean start) {
         if (store.state.active != null) {
             toast("请先结束当前训练。");
             return;
         }
-        Runnable load = () -> {
-            if (change(() -> store.state.draft = plan.copy())) switchTab(0);
+        Runnable apply = () -> {
+            if (start) startWorkout(plan, true);
+            else if (change(() -> store.state.draft = plan)) switchTab(0);
         };
-        if (store.state.draft.movements.isEmpty()) load.run();
-        else confirm("替换今日动作计划？", "将载入「" + plan.name + "」。", "载入", load);
+        if (store.state.draft.movements.isEmpty()) apply.run();
+        else confirm("替换今日动作计划？", "将载入「" + plan.name + "」。",
+                start ? "开始训练" : "载入", apply);
     }
 
     private void savePreset(Training.Plan plan) {
+        if (store.state.presets.isEmpty()) {
+            saveNewPreset(plan);
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("存为预设")
+                .setItems(new String[]{"新建预设", "追加到已有预设", "覆盖已有预设"}, (d, which) -> {
+                    if (which == 0) saveNewPreset(plan);
+                    else pickPreset(plan, which == 1);
+                }).show();
+    }
+
+    private void saveNewPreset(Training.Plan plan) {
         nameDialog("存为预设", plan.name, name -> {
             Training.Plan copy = plan.copy();
             copy.name = name;
+            copy.sourcePreset = "";
             if (change(() -> store.state.presets.add(copy))) toast("预设已保存");
         });
+    }
+
+    private void pickPreset(Training.Plan source, boolean append) {
+        String[] labels = store.state.presets.stream()
+                .map(plan -> plan.name + " · " + count(plan.movements.size(), plan.totalSets())).toArray(String[]::new);
+        new AlertDialog.Builder(this).setTitle(append ? "追加到哪个预设？" : "覆盖哪个预设？")
+                .setItems(labels, (d, index) -> {
+                    Training.Plan destination = store.state.presets.get(index);
+                    if (append && source.movements.size() + destination.movements.size() > Training.MAX_MOVEMENTS) {
+                        toast("追加后会超过 " + Training.MAX_MOVEMENTS + " 个动作。");
+                        return;
+                    }
+                    Training.Plan updated = append ? destination.appended(source) : source.copy();
+                    updated.name = destination.name;
+                    updated.sourcePreset = "";
+                    previewPreset(updated, append, index);
+                }).show();
+    }
+
+    private void previewPreset(Training.Plan plan, boolean append, int index) {
+        LinearLayout form = column();
+        place(form, text(count(plan.movements.size(), plan.totalSets()), 15, TEXT, true), 0);
+        for (int i = 0; i < plan.movements.size(); i++) {
+            Training.Movement movement = plan.movements.get(i);
+            place(form, text((i + 1) + ". " + movement.name + " · " + movement.sets + " 组",
+                    15, TEXT, false), 9);
+            if (movement.sets > 1) {
+                StringBuilder rests = new StringBuilder("组间休息 ");
+                for (int set = 0; set < movement.sets - 1; set++) {
+                    if (set > 0) rests.append(" / ");
+                    rests.append(RestService.format(movement.rest.seconds(set) * 1000L));
+                }
+                place(form, text(rests.toString(), 13, MUTED, false), 2);
+            }
+            if (i + 1 < plan.movements.size()) {
+                place(form, text("动作间休息 " + duration(plan.rest.seconds(i)), 13, MUTED, false), 2);
+            }
+        }
+        submitDialog((append ? "追加到「" : "覆盖「") + plan.name + "」", form,
+                append ? "确认追加" : "确认覆盖", () -> {
+                    if (!change(() -> store.state.presets.set(index, plan))) return false;
+                    toast("预设已保存");
+                    return true;
+                });
     }
 
     private void history() {
@@ -545,8 +683,10 @@ public final class MainActivity extends Activity {
     private void workoutDetail(Training.Workout workout) {
         LinearLayout header = card(body, RAISED, 2);
         place(header, text(workout.plan.name, 25, TEXT, true), 0);
-        place(header, text(stamp(workout.started, DAY) + " · " + sessionDuration(workout),
+        place(header, text(stamp(workout.started, DAY) + " · " + sessionDuration(workout)
+                        + " · " + workout.entries.size() + " 组",
                 14, MUTED, false), 6);
+        if (!workout.note.isEmpty()) place(header, text(workout.note, 14, MUTED, false), 8);
         LinearLayout group = null;
         int shown = -1;
         for (int i = 0; i < workout.entries.size(); i++) {
@@ -555,16 +695,27 @@ public final class MainActivity extends Activity {
             if (shown != position.movement()) {
                 shown = position.movement();
                 group = card(body, PANEL, 12);
-                place(group, text(workout.plan.movements.get(shown).name, 19, TEXT, true), 0);
+                Training.Movement movement = workout.plan.movements.get(shown);
+                place(group, text(movement.name, 19, TEXT, true), 0);
+                movementDetails(group, movement);
+                if (!movement.note.isEmpty()) place(group, text(movement.note, 13, MUTED, false), 4);
             }
             place(group, text("第 " + (position.set() + 1) + " 组 · " + weightLabel(entry.weight)
                     + " × " + entry.reps + " 次", 15, TEXT, false), 9);
+            if (entry.rpe != null || entry.rir != null) {
+                String effort = entry.rpe == null ? "" : "RPE " + number(entry.rpe);
+                if (entry.rir != null) effort += (effort.isEmpty() ? "" : " · ") + "RIR " + entry.rir;
+                place(group, text(effort, 13, MUTED, false), 3);
+            }
             if (entry.plannedRest > 0) {
                 String label = entry.restResult.equals("skipped") ? "已跳过 · 计时 " : "计时 ";
                 place(group, text(label + duration(Math.round(entry.actualRest / 1000.0))
                         + " / 计划 " + duration(entry.plannedRest), 13, MUTED, false), 3);
             }
         }
+        place(body, button("复制为今日训练", true, () -> useToday(workout.repeatPlan(), false)), 12);
+        place(body, button("导出本次训练 CSV", false,
+                () -> exportWorkout(store.state.history.indexOf(workout))), 8);
         actions(body, "存为预设", () -> savePreset(workout.plan), "删除记录",
                 () -> confirm("删除这条训练？", workout.plan.name, "删除", () -> {
                     historyDetail = null;
@@ -582,7 +733,7 @@ public final class MainActivity extends Activity {
         }
         Training.Movement movement;
         try {
-            movement = index < 0 ? new Training.Movement("")
+            movement = index < 0 ? new Training.Movement("", store.state.defaultSetRest)
                     : Training.Movement.read(plan.movements.get(index).json());
         } catch (JSONException e) {
             throw new IllegalStateException(e);
@@ -595,6 +746,10 @@ public final class MainActivity extends Activity {
         name.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_dropdown_item_1line, movementNames()));
         labeled(form, "动作名称", name, 0);
 
+        EditText muscle = input(movement.muscle, InputType.TYPE_CLASS_TEXT, 60);
+        EditText equipment = input(movement.equipment, InputType.TYPE_CLASS_TEXT, 60);
+        inputPair(form, "肌群（选填）", muscle, "器械（选填）", equipment);
+
         NumberPicker sets = picker(1, Training.MAX_SETS, movement.sets);
         LinearLayout setRow = row();
         setRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -602,10 +757,22 @@ public final class MainActivity extends Activity {
         setRow.addView(sets, new LinearLayout.LayoutParams(dp(86), dp(120)));
         place(form, setRow, 2);
 
-        EditText weight = input(number(movement.weight),
+        double originalWeight = movement.weight;
+        EditText weight = input(store.state.weightUnit.format(originalWeight),
                 InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL, 10);
         EditText reps = input(Integer.toString(movement.reps), InputType.TYPE_CLASS_NUMBER, 3);
-        inputPair(form, "初始重量（kg）", weight, "初始次数", reps);
+        inputPair(form, weightCaption("默认重量"), weight, "默认次数", reps);
+        Button editTargets = button("设置每组目标", false, () -> {
+            try {
+                movement.weight = weightValue(weight, originalWeight);
+                movement.reps = repValue(reps);
+                movement.resizeTargets();
+                editTargets(movement);
+            } catch (NumberFormatException e) {
+                toast("请先填写有效的默认重量和次数。");
+            }
+        });
+        place(form, editTargets, 6);
         EditText note = input(movement.note, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, 300);
         note.setSingleLine(false);
         note.setMaxLines(3);
@@ -628,19 +795,70 @@ public final class MainActivity extends Activity {
                 return false;
             }
             try {
-                movement.weight = weightValue(weight);
+                movement.weight = weightValue(weight, originalWeight);
                 movement.reps = repValue(reps);
             } catch (NumberFormatException e) {
-                toast("重量须为 0–9999 kg，次数须为 1–999。");
+                toast("请检查默认重量和次数，次数须为 1–999。");
                 return false;
             }
             movement.name = value;
+            movement.muscle = muscle.getText().toString().trim();
+            movement.equipment = equipment.getText().toString().trim();
             movement.note = note.getText().toString().trim();
+            movement.resizeTargets();
             return editPlan(persist, () -> {
                 if (index < 0) plan.add(movement);
                 else plan.movements.set(index, movement);
             });
         });
+    }
+
+    private void editTargets(Training.Movement movement) {
+        LinearLayout form = column();
+        CheckBox custom = check("为每组指定重量和次数", !movement.targets.isEmpty());
+        place(form, custom, 0);
+        LinearLayout individual = column();
+        ArrayList<EditText> weights = new ArrayList<>();
+        ArrayList<EditText> reps = new ArrayList<>();
+        for (int i = 0; i < movement.sets; i++) {
+            Training.Target target = movement.target(i);
+            place(individual, text("第 " + (i + 1) + " 组", 15, TEXT, true), 10);
+            EditText setWeight = input(store.state.weightUnit.format(target.weight()),
+                    InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL, 10);
+            EditText setReps = input(Integer.toString(target.reps()), InputType.TYPE_CLASS_NUMBER, 3);
+            inputPair(individual, weightCaption("目标重量"), setWeight, "目标次数", setReps);
+            weights.add(setWeight);
+            reps.add(setReps);
+        }
+        individual.setVisibility(custom.isChecked() ? View.VISIBLE : View.GONE);
+        custom.setOnCheckedChangeListener((v, checked) -> individual.setVisibility(checked ? View.VISIBLE : View.GONE));
+        place(form, individual, 2);
+        submitDialog("每组目标", form, "确定", () -> {
+            ArrayList<Training.Target> targets = new ArrayList<>();
+            if (custom.isChecked()) {
+                try {
+                    for (int i = 0; i < movement.sets; i++) {
+                        targets.add(new Training.Target(weightValue(weights.get(i), movement.target(i).weight()),
+                                repValue(reps.get(i))));
+                    }
+                } catch (NumberFormatException e) {
+                    toast("请检查每组重量和次数。");
+                    return false;
+                }
+            }
+            movement.targets.clear();
+            movement.targets.addAll(targets);
+            return true;
+        });
+    }
+
+    private void movementDetails(LinearLayout target, Training.Movement movement) {
+        if (movement.muscle.isEmpty() && movement.equipment.isEmpty()) return;
+        String description = movement.muscle;
+        if (!movement.equipment.isEmpty()) {
+            description += (description.isEmpty() ? "" : " · ") + movement.equipment;
+        }
+        place(target, text(description, 13, MUTED, false), 4);
     }
 
     private void movementMenu(Training.Plan plan, int index, boolean persist) {
@@ -744,27 +962,84 @@ public final class MainActivity extends Activity {
 
     private void settings() {
         LinearLayout form = column();
+        WorkoutStore.State state = store.state;
+        place(form, text("训练默认值", 17, TEXT, true), 0);
+        Training.WeightUnit[] unit = {state.weightUnit};
+        Button unitChoice = button("重量单位 · " + unit[0].symbol, false, () -> {});
+        unitChoice.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("重量单位")
+                .setSingleChoiceItems(new String[]{"千克（kg）", "磅（lb）"}, unit[0].ordinal(), (d, which) -> {
+                    unit[0] = Training.WeightUnit.values()[which];
+                    unitChoice.setText("重量单位 · " + unit[0].symbol);
+                    d.dismiss();
+                }).setNegativeButton("取消", null).show());
+        place(form, unitChoice, 8);
+        int[] defaults = {state.defaultSetRest, state.defaultMovementRest};
+        timeSetting(form, "默认组间休息", defaults, 0);
+        timeSetting(form, "默认动作间休息", defaults, 1);
+        place(form, text("默认时间用于新建动作和计划。", 13, MUTED, false), 6);
+
+        place(form, text("提醒", 17, TEXT, true), 14);
         CheckBox vibrate = check("间歇结束时震动", store.state.vibrate);
         CheckBox sound = check("间歇结束时播放提示音", store.state.sound);
         CheckBox keep = check("训练时保持屏幕常亮", store.state.keepScreenOn);
         place(form, vibrate, 0);
         place(form, sound, 0);
-        place(form, keep, 0);
-        place(form, text("通知权限控制锁屏倒计时和间歇提醒。", 14, MUTED, false), 10);
+        String[] tone = {state.tone};
+        String[] tones = {"system", "short", "double"};
+        Button toneChoice = button(RestService.toneLabel(tone[0]), false, () -> {});
+        toneChoice.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("提示音")
+                .setSingleChoiceItems(new String[]{"系统提示音", "短提示音", "双提示音"},
+                        java.util.Arrays.asList(tones).indexOf(tone[0]), (d, which) -> {
+                            tone[0] = tones[which];
+                            toneChoice.setText(RestService.toneLabel(tone[0]));
+                            d.dismiss();
+                        }).setNegativeButton("取消", null).show());
+        place(form, toneChoice, 4);
+        place(form, keep, 8);
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        String notice = manager.areNotificationsEnabled()
+                ? "勿扰模式或后台省电设置可能限制锁屏提醒。"
+                : "通知已关闭。应用打开时，休息结束会显示提示。";
+        place(form, text(notice, 14, MUTED, false), 10);
         place(form, button("打开系统通知设置", false, () ->
                 launchSettings(Settings.ACTION_APP_NOTIFICATION_SETTINGS)), 8);
         if (Build.VERSION.SDK_INT >= 36) {
-            NotificationManager manager = getSystemService(NotificationManager.class);
             String status = manager.canPostPromotedNotifications() ? "系统允许实时更新" : "系统当前限制实时更新";
             place(form, text(status + "。状态栏胶囊由手机系统决定。", 14, MUTED, false), 10);
             place(form, button("打开实时更新设置", false, () ->
                     launchSettings(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS)), 8);
         }
-        submitDialog("设置", form, "保存", () -> change(() -> {
+        place(form, text("数据", 17, TEXT, true), 14);
+        Button data = button("导出与恢复", false, () -> {});
+        place(form, data, 8);
+        place(form, button("关于与隐私", false, () -> new AlertDialog.Builder(this).setTitle("健身计时 0.2.0")
+                .setMessage("训练记录保存在本机。通知显示计时信息，导出的备份和表格可能包含个人训练备注。")
+                .setPositiveButton("关闭", null).show()), 8);
+        java.util.function.BooleanSupplier saveSettings = () -> change(() -> {
             store.state.vibrate = vibrate.isChecked();
             store.state.sound = sound.isChecked();
             store.state.keepScreenOn = keep.isChecked();
+            store.state.weightUnit = unit[0];
+            store.state.defaultSetRest = defaults[0];
+            store.state.defaultMovementRest = defaults[1];
+            if (store.state.draft.movements.isEmpty()) store.state.draft.rest.common = defaults[1];
+            store.state.tone = tone[0];
+        });
+        AlertDialog settingsDialog = submitDialog("设置", form, "保存", saveSettings);
+        data.setOnClickListener(v -> {
+            if (!store.unavailable() && !saveSettings.getAsBoolean()) return;
+            settingsDialog.dismiss();
+            navigate(3);
+        });
+    }
+
+    private void timeSetting(LinearLayout form, String label, int[] values, int index) {
+        Button button = button(label + " · " + RestService.format(values[index] * 1000L), false, () -> {});
+        button.setOnClickListener(v -> timeDialog(label, values[index], selected -> {
+            values[index] = selected;
+            button.setText(label + " · " + RestService.format(selected * 1000L));
         }));
+        place(form, button, 6);
     }
 
     private void launchSettings(String action) {
@@ -783,6 +1058,7 @@ public final class MainActivity extends Activity {
                 14, MUTED, false), 8);
         if (!store.unavailable()) {
             place(csv, button("导出 CSV", true, () -> createDocument(CSV, "text/csv", "csv")), 14);
+            place(csv, button("按日期范围导出", false, this::chooseDateRange), 7);
         }
         LinearLayout backup = card(body, PANEL, 12);
         place(backup, text("完整备份", 20, TEXT, true), 0);
@@ -797,13 +1073,82 @@ public final class MainActivity extends Activity {
             intent.setType("*/*");
             startActivityForResult(intent, IMPORT);
         }), 8);
+        place(backup, text("备份与 CSV 可能包含个人训练数据。", 13, MUTED, false), 10);
+        if (!store.unavailable()) {
+            place(body, button("清空本机数据", false, () -> confirm("清空本机训练数据？",
+                    "训练记录、预设、当前训练和设置都会被清除。已导出的文件仍可用于恢复。",
+                    "确认清空", () -> {
+                        if (run(() -> store.restore(new WorkoutStore.State()))) {
+                            syncTimer();
+                            toast("本机数据已清空");
+                        }
+                    })), 14);
+        }
+    }
+
+    private void chooseDateRange() {
+        if (store.state.history.isEmpty()) {
+            toast("还没有训练记录。");
+            return;
+        }
+        LinearLayout form = column();
+        LocalDate today = LocalDate.now();
+        LocalDate[] days = {today.minusDays(30), today};
+        dateSetting(form, "从", days, 0);
+        dateSetting(form, "到", days, 1);
+        submitDialog("按日期范围导出", form, "选择保存位置", () -> {
+            if (days[0].isAfter(days[1])) {
+                toast("开始日期须早于或等于结束日期。");
+                return false;
+            }
+            if (store.state.sessionsBetween(days[0], days[1], ZoneId.systemDefault()).isEmpty()) {
+                toast("这个日期范围内没有训练记录。");
+                return false;
+            }
+            exportFrom = days[0].toString();
+            exportThrough = days[1].toString();
+            createDocument(CSV_RANGE, "text/csv", "csv");
+            return true;
+        });
+    }
+
+    private void dateSetting(LinearLayout form, String label, LocalDate[] days, int index) {
+        Button button = button(label + " " + days[index].format(DAY), false, () -> {});
+        button.setOnClickListener(v -> {
+            LocalDate initial = days[index];
+            new DatePickerDialog(this, (view, year, month, day) -> {
+                days[index] = LocalDate.of(year, month + 1, day);
+                button.setText(label + " " + days[index].format(DAY));
+            }, initial.getYear(), initial.getMonthValue() - 1, initial.getDayOfMonth()).show();
+        });
+        place(form, button, 6);
+    }
+
+    private void exportPreset(int index) {
+        exportIndex = index;
+        createDocument(CSV_PRESET, "text/csv", "csv");
+    }
+
+    private void exportWorkout(int index) {
+        if (index < 0) return;
+        exportIndex = index;
+        createDocument(CSV_SESSION, "text/csv", "csv");
     }
 
     private void createDocument(int code, String type, String extension) {
-        String day = Instant.now().atZone(ZoneId.systemDefault()).toLocalDate().toString();
+        String name = switch (code) {
+            case CSV_RANGE -> "健身计时-" + exportFrom + "至" + exportThrough;
+            case CSV_PRESET -> "健身预设-" + fileName(store.state.presets.get(exportIndex).name);
+            case CSV_SESSION -> "健身记录-" + fileName(store.state.history.get(exportIndex).plan.name);
+            default -> "健身计时-" + LocalDate.now();
+        };
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType(type).putExtra(Intent.EXTRA_TITLE, "健身计时-" + day + "." + extension);
+                .setType(type).putExtra(Intent.EXTRA_TITLE, name + "." + extension);
         startActivityForResult(intent, code);
+    }
+
+    private String fileName(String raw) {
+        return raw.replaceAll("[^\\p{L}\\p{N} _-]", "_");
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -812,8 +1157,24 @@ public final class MainActivity extends Activity {
         Uri uri = data.getData();
         if (request == IMPORT) {
             new Thread(() -> readBackup(uri), "backup-read").start();
-        } else if (request == CSV || request == BACKUP) {
-            String output = request == CSV ? store.state.csv() : store.state.json().toString();
+        } else {
+            WorkoutStore.State state = store.state;
+            String output = switch (request) {
+                case CSV -> state.csv();
+                case BACKUP -> state.json().toString();
+                case CSV_RANGE -> exportFrom == null || exportThrough == null ? null : WorkoutStore.State.csv(
+                        state.sessionsBetween(LocalDate.parse(exportFrom), LocalDate.parse(exportThrough),
+                                ZoneId.systemDefault()));
+                case CSV_SESSION -> exportIndex < 0 || exportIndex >= state.history.size() ? null
+                        : WorkoutStore.State.csv(java.util.Collections.singletonList(state.history.get(exportIndex)));
+                case CSV_PRESET -> exportIndex < 0 || exportIndex >= state.presets.size() ? null
+                        : WorkoutStore.State.presetCsv(state.presets.get(exportIndex));
+                default -> null;
+            };
+            if (output == null) {
+                toast("导出项目已不可用，请重新选择。");
+                return;
+            }
             new Thread(() -> {
                 try (OutputStream stream = getContentResolver().openOutputStream(uri, "wt")) {
                     if (stream == null) throw new IOException("No destination");
@@ -902,7 +1263,7 @@ public final class MainActivity extends Activity {
         void run() throws IOException;
     }
 
-    private void submitDialog(String title, LinearLayout form, String label,
+    private AlertDialog submitDialog(String title, LinearLayout form, String label,
             java.util.function.BooleanSupplier submit) {
         form.setPadding(dp(22), dp(8), dp(22), dp(12));
         ScrollView frame = new ScrollView(this);
@@ -914,6 +1275,7 @@ public final class MainActivity extends Activity {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             if (submit.getAsBoolean()) dialog.dismiss();
         });
+        return dialog;
     }
 
     private void confirm(String title, String detail, String label, Runnable action) {
@@ -1063,15 +1425,29 @@ public final class MainActivity extends Activity {
                 .hideSoftInputFromWindow(input.getWindowToken(), 0);
     }
 
-    private static double weightValue(EditText view) {
-        double value = Double.parseDouble(view.getText().toString().trim().replace(',', '.'));
-        if (!Double.isFinite(value) || value < 0 || value > 9999) throw new NumberFormatException();
-        return value;
+    private double weightValue(EditText view, double originalKg) {
+        return store.state.weightUnit.parse(view.getText().toString(), originalKg);
     }
 
     private static int repValue(EditText view) {
         int value = Integer.parseInt(view.getText().toString().trim());
         if (value < 1 || value > 999) throw new NumberFormatException();
+        return value;
+    }
+
+    private static Double rpeValue(EditText view) {
+        String text = view.getText().toString().trim();
+        if (text.isEmpty()) return null;
+        double value = Double.parseDouble(text.replace(',', '.'));
+        if (!Double.isFinite(value) || value < 1 || value > 10) throw new NumberFormatException();
+        return value;
+    }
+
+    private static Integer rirValue(EditText view) {
+        String text = view.getText().toString().trim();
+        if (text.isEmpty()) return null;
+        int value = Integer.parseInt(text);
+        if (value < 0 || value > 30) throw new NumberFormatException();
         return value;
     }
 
@@ -1097,8 +1473,12 @@ public final class MainActivity extends Activity {
         return java.math.BigDecimal.valueOf(value).stripTrailingZeros().toPlainString();
     }
 
-    private static String weightLabel(double weight) {
-        return weight == 0 ? "自重" : number(weight) + " kg";
+    private String weightCaption(String label) {
+        return label + "（" + store.state.weightUnit.symbol + "）";
+    }
+
+    private String weightLabel(double weight) {
+        return weight == 0 ? "自重" : store.state.weightUnit.format(weight) + " " + store.state.weightUnit.symbol;
     }
 
     private void toast(String message) {

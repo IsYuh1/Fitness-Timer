@@ -15,9 +15,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.List;
 
 final class WorkoutStore {
     private static WorkoutStore instance;
@@ -26,6 +28,7 @@ final class WorkoutStore {
     private IOException loadError;
     State state = new State();
     Runnable listener;
+    Runnable restAlert;
 
     private WorkoutStore(Context context) {
         file = new AtomicFile(new File(context.getFilesDir(), "workouts.json"));
@@ -100,8 +103,8 @@ final class WorkoutStore {
         return rest.remaining(SystemClock.elapsedRealtime(), System.currentTimeMillis(), bootCount);
     }
 
-    void complete(double weight, int reps) throws IOException {
-        change(() -> state.active.complete(weight, reps, SystemClock.elapsedRealtime(),
+    void complete(double weight, int reps, Double rpe, Integer rir) throws IOException {
+        change(() -> state.active.complete(weight, reps, rpe, rir, SystemClock.elapsedRealtime(),
                 System.currentTimeMillis(), bootCount));
     }
 
@@ -150,6 +153,14 @@ final class WorkoutStore {
         boolean vibrate = true;
         boolean sound;
         boolean keepScreenOn;
+        Training.WeightUnit weightUnit = Training.WeightUnit.KG;
+        int defaultSetRest = 90;
+        int defaultMovementRest = 120;
+        String tone = "system";
+
+        Training.Plan newPlan(String name) {
+            return new Training.Plan(name, defaultMovementRest);
+        }
 
         JSONObject json() {
             JSONObject data = new JSONObject();
@@ -165,6 +176,10 @@ final class WorkoutStore {
             Training.put(data, "vibrate", vibrate);
             Training.put(data, "sound", sound);
             Training.put(data, "keepScreenOn", keepScreenOn);
+            Training.put(data, "weightUnit", weightUnit.symbol);
+            Training.put(data, "defaultSetRest", defaultSetRest);
+            Training.put(data, "defaultMovementRest", defaultMovementRest);
+            Training.put(data, "tone", tone);
             return data;
         }
 
@@ -192,20 +207,54 @@ final class WorkoutStore {
             state.vibrate = data.getBoolean("vibrate");
             state.sound = data.getBoolean("sound");
             state.keepScreenOn = data.getBoolean("keepScreenOn");
+            if (data.has("weightUnit")) {
+                state.weightUnit = switch (data.getString("weightUnit")) {
+                    case "kg" -> Training.WeightUnit.KG;
+                    case "lb" -> Training.WeightUnit.LB;
+                    default -> throw new JSONException("weightUnit");
+                };
+            }
+            if (data.has("defaultSetRest")) {
+                state.defaultSetRest = Training.bounded(data, "defaultSetRest", 0, Training.MAX_REST);
+            }
+            if (data.has("defaultMovementRest")) {
+                state.defaultMovementRest = Training.bounded(data, "defaultMovementRest", 0, Training.MAX_REST);
+            }
+            if (data.has("tone")) {
+                state.tone = data.getString("tone");
+                switch (state.tone) {
+                    case "system", "short", "double" -> { }
+                    default -> throw new JSONException("tone");
+                }
+            }
             return state;
         }
 
-        String csv() {
-            StringBuilder csv = new StringBuilder("\uFEFF训练名称,开始时间,结束时间,动作,组,重量(kg),次数,组完成时间,计划间歇(秒),实际计时(秒),间歇状态\r\n");
-            DateTimeFormatter time = DateTimeFormatter.ISO_OFFSET_DATE_TIME.withZone(ZoneId.systemDefault());
+        List<Training.Workout> sessionsBetween(LocalDate from, LocalDate through, ZoneId zone) {
+            ArrayList<Training.Workout> selected = new ArrayList<>();
             for (Training.Workout workout : history) {
+                LocalDate day = Instant.ofEpochMilli(workout.started).atZone(zone).toLocalDate();
+                if (!day.isBefore(from) && !day.isAfter(through)) selected.add(workout);
+            }
+            return selected;
+        }
+
+        String csv() {
+            return csv(history);
+        }
+
+        static String csv(List<Training.Workout> sessions) {
+            StringBuilder csv = new StringBuilder("\uFEFF训练名称,开始时间,结束时间,动作,组,重量(kg),次数,组完成时间,计划间歇(秒),实际计时(秒),间歇状态,RPE,RIR,动作备注,训练备注,预设名称,肌群,器械\r\n");
+            DateTimeFormatter time = DateTimeFormatter.ISO_OFFSET_DATE_TIME.withZone(ZoneId.systemDefault());
+            for (Training.Workout workout : sessions) {
                 for (int i = 0; i < workout.entries.size(); i++) {
                     Training.Position position = workout.position(i);
                     Training.SetEntry set = workout.entries.get(i);
+                    Training.Movement movement = workout.plan.movements.get(position.movement());
                     csv.append(cell(workout.plan.name)).append(',')
                             .append(time.format(Instant.ofEpochMilli(workout.started))).append(',')
                             .append(time.format(Instant.ofEpochMilli(workout.ended))).append(',')
-                            .append(cell(workout.plan.movements.get(position.movement()).name)).append(',')
+                            .append(cell(movement.name)).append(',')
                             .append(position.set() + 1).append(',')
                             .append(set.weight).append(',')
                             .append(set.reps).append(',')
@@ -216,7 +265,35 @@ final class WorkoutStore {
                                 case "done" -> "完成";
                                 case "skipped" -> "跳过";
                                 default -> "无";
-                            }).append("\r\n");
+                            }).append(',')
+                            .append(set.rpe == null ? "" : set.rpe).append(',')
+                            .append(set.rir == null ? "" : set.rir).append(',')
+                            .append(cell(movement.note)).append(',')
+                            .append(cell(workout.note)).append(',')
+                            .append(cell(workout.plan.sourcePreset)).append(',')
+                            .append(cell(movement.muscle)).append(',')
+                            .append(cell(movement.equipment)).append("\r\n");
+                }
+            }
+            return csv.toString();
+        }
+
+        static String presetCsv(Training.Plan plan) {
+            StringBuilder csv = new StringBuilder("\uFEFF预设名称,动作顺序,动作,组,目标重量(kg),目标次数,组间休息(秒),动作间休息(秒),肌群,器械,备注\r\n");
+            for (int i = 0; i < plan.movements.size(); i++) {
+                Training.Movement movement = plan.movements.get(i);
+                for (int set = 0; set < movement.sets; set++) {
+                    Training.Target target = movement.target(set);
+                    boolean last = set + 1 == movement.sets;
+                    csv.append(cell(plan.name)).append(',').append(i + 1).append(',')
+                            .append(cell(movement.name)).append(',').append(set + 1).append(',')
+                            .append(target.weight()).append(',').append(target.reps()).append(',');
+                    if (!last) csv.append(movement.rest.seconds(set));
+                    csv.append(',');
+                    if (last && i + 1 < plan.movements.size()) csv.append(plan.rest.seconds(i));
+                    csv.append(',').append(cell(movement.muscle)).append(',')
+                            .append(cell(movement.equipment)).append(',')
+                            .append(cell(movement.note)).append("\r\n");
                 }
             }
             return csv.toString();

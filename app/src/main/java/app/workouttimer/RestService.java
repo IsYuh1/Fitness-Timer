@@ -134,6 +134,8 @@ public final class RestService extends Service {
                         : "接下来 · " + movement + " 第 " + (next.set() + 1) + " 组")
                 .addAction(new Notification.Action.Builder(null, rest.paused > 0 ? "继续" : "暂停",
                         action(rest, "toggle")).build())
+                .addAction(new Notification.Action.Builder(null, "＋15 秒",
+                        action(rest, "extend")).build())
                 .addAction(new Notification.Action.Builder(null, "跳过",
                         action(rest, "skip")).build());
         if (rest.paused == 0 && remaining > 0) {
@@ -165,20 +167,31 @@ public final class RestService extends Service {
     }
 
     private void alert(boolean betweenMovements) {
-        if (Build.VERSION.SDK_INT >= 33
+        if (!notifications.areNotificationsEnabled() || (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) return;
+                != PackageManager.PERMISSION_GRANTED)) {
+            if (store.restAlert != null) store.restAlert.run();
+            return;
+        }
         boolean vibrate = store.state.vibrate;
         boolean sound = store.state.sound;
-        String channelId = "rest_complete_" + (vibrate ? "v" : "0") + (sound ? "s" : "0");
+        String tone = store.state.tone;
+        String channelId = "rest_complete_" + (vibrate ? "v" : "0") + (sound ? "s" : "0")
+                + (sound && !tone.equals("system") ? "_" + tone : "");
         NotificationChannel channel = new NotificationChannel(channelId,
-                "间歇结束 · " + (vibrate ? "震动" : "") + (sound ? "提示音" : "")
+                "间歇结束 · " + (vibrate ? "震动" : "") + (vibrate && sound ? "＋" : "")
+                        + (sound ? toneLabel(tone) : "")
                         + (!vibrate && !sound ? "静音" : ""), NotificationManager.IMPORTANCE_DEFAULT);
         channel.enableVibration(vibrate);
         if (vibrate) channel.setVibrationPattern(new long[]{0, 250, 130, 250});
-        channel.setSound(sound ? RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        channel.setSound(sound ? soundUri(tone)
                 : null, new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build());
         notifications.createNotificationChannel(channel);
+        NotificationChannel active = notifications.getNotificationChannel(channelId);
+        if (active == null || active.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+            if (store.restAlert != null) store.restAlert.run();
+            return;
+        }
         notifications.notify(ALERT_ID, new Notification.Builder(this, channelId)
                 .setSmallIcon(R.drawable.ic_workout)
                 .setContentTitle(betweenMovements ? "动作间歇结束" : "组间休息结束")
@@ -187,6 +200,20 @@ public final class RestService extends Service {
                 .setAutoCancel(true)
                 .setTimeoutAfter(30_000)
                 .build());
+    }
+
+    private Uri soundUri(String tone) {
+        if (tone.equals("system")) return RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        return new Uri.Builder().scheme("android.resource").authority(getPackageName())
+                .appendPath("raw").appendPath("rest_" + tone).build();
+    }
+
+    static String toneLabel(String tone) {
+        return switch (tone) {
+            case "short" -> "短提示音";
+            case "double" -> "双提示音";
+            default -> "系统提示音";
+        };
     }
 
     static String format(long millis) {

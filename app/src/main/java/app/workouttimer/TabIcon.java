@@ -21,6 +21,11 @@ final class TabIcon extends View {
         setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     }
 
+    void setTint(int color) {
+        paint.setColor(color);
+        invalidate();
+    }
+
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         canvas.save();

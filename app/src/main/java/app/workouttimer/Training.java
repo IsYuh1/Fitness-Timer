@@ -5,6 +5,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.UUID;
 
 final class Training {
@@ -23,6 +25,12 @@ final class Training {
     static String name(JSONObject data, String key) throws JSONException {
         String value = data.getString(key).trim();
         if (value.isEmpty() || value.length() > 80) throw new JSONException(key);
+        return value;
+    }
+
+    static String optionalText(JSONObject data, String key, int max) throws JSONException {
+        String value = data.has(key) ? data.getString(key) : "";
+        if (value.length() > max) throw new JSONException(key);
         return value;
     }
 
@@ -80,11 +88,29 @@ final class Training {
         double weight;
         int reps = 12;
         String note = "";
-        Breaks rest = new Breaks(90);
+        String muscle = "";
+        String equipment = "";
+        Breaks rest;
+        final ArrayList<Target> targets = new ArrayList<>();
 
         Movement(String name) {
+            this(name, 90);
+        }
+
+        Movement(String name, int defaultRest) {
             this.name = name;
+            rest = new Breaks(defaultRest);
             rest.resize(sets - 1);
+        }
+
+        Target target(int index) {
+            return targets.isEmpty() ? new Target(weight, reps) : targets.get(index);
+        }
+
+        void resizeTargets() {
+            if (targets.isEmpty()) return;
+            while (targets.size() > sets) targets.remove(targets.size() - 1);
+            while (targets.size() < sets) targets.add(new Target(weight, reps));
         }
 
         JSONObject json() {
@@ -94,6 +120,13 @@ final class Training {
             put(data, "weightKg", weight);
             put(data, "reps", reps);
             put(data, "note", note);
+            if (!muscle.isEmpty()) put(data, "muscle", muscle);
+            if (!equipment.isEmpty()) put(data, "equipment", equipment);
+            if (!targets.isEmpty()) {
+                JSONArray array = new JSONArray();
+                for (Target target : targets) array.put(target.json());
+                put(data, "targets", array);
+            }
             put(data, "rest", rest.json());
             return data;
         }
@@ -103,10 +136,56 @@ final class Training {
             movement.sets = bounded(data, "sets", 1, MAX_SETS);
             movement.weight = weight(data);
             movement.reps = bounded(data, "reps", 1, 999);
-            movement.note = data.getString("note");
-            if (movement.note.length() > 300) throw new JSONException("note");
+            movement.note = optionalText(data, "note", 300);
+            movement.muscle = optionalText(data, "muscle", 60);
+            movement.equipment = optionalText(data, "equipment", 60);
+            if (data.has("targets")) {
+                JSONArray targets = data.getJSONArray("targets");
+                if (targets.length() != movement.sets) throw new JSONException("targets");
+                for (int i = 0; i < targets.length(); i++) {
+                    movement.targets.add(Target.read(targets.getJSONObject(i)));
+                }
+            }
             movement.rest = Breaks.read(data.getJSONObject("rest"), movement.sets - 1);
             return movement;
+        }
+    }
+
+    record Target(double weight, int reps) {
+        JSONObject json() {
+            JSONObject data = new JSONObject();
+            put(data, "weightKg", weight);
+            put(data, "reps", reps);
+            return data;
+        }
+
+        static Target read(JSONObject data) throws JSONException {
+            return new Target(Training.weight(data), bounded(data, "reps", 1, 999));
+        }
+    }
+
+    enum WeightUnit {
+        KG("kg", 1), LB("lb", 0.45359237);
+
+        final String symbol;
+        private final double kgPerUnit;
+
+        WeightUnit(String symbol, double kgPerUnit) {
+            this.symbol = symbol;
+            this.kgPerUnit = kgPerUnit;
+        }
+
+        String format(double kg) {
+            BigDecimal value = BigDecimal.valueOf(kg / kgPerUnit);
+            if (this == LB) value = value.setScale(2, RoundingMode.HALF_UP);
+            return value.stripTrailingZeros().toPlainString();
+        }
+
+        double parse(String text, double originalKg) {
+            double entered = Double.parseDouble(text.trim().replace(',', '.'));
+            double kg = entered == Double.parseDouble(format(originalKg)) ? originalKg : entered * kgPerUnit;
+            if (!Double.isFinite(kg) || kg < 0 || kg > 9999) throw new NumberFormatException();
+            return kg;
         }
     }
 
@@ -120,11 +199,17 @@ final class Training {
 
     static final class Plan {
         String name;
-        Breaks rest = new Breaks(120);
+        String sourcePreset = "";
+        Breaks rest;
         final ArrayList<Movement> movements = new ArrayList<>();
 
         Plan(String name) {
+            this(name, 120);
+        }
+
+        Plan(String name, int defaultRest) {
             this.name = name;
+            rest = new Breaks(defaultRest);
         }
 
         void remove(int index) {
@@ -137,6 +222,30 @@ final class Training {
         void add(Movement movement) {
             movements.add(movement);
             rest.resize(movements.size() - 1);
+        }
+
+        Plan appended(Plan source) {
+            if (movements.size() + source.movements.size() > MAX_MOVEMENTS) {
+                throw new IllegalArgumentException("Too many movements");
+            }
+            if (source.movements.isEmpty()) return copy();
+            if (movements.isEmpty()) {
+                Plan result = source.copy();
+                result.name = name;
+                result.sourcePreset = sourcePreset;
+                return result;
+            }
+            Plan result = copy();
+            result.rest.values.clear();
+            for (int i = 0; i < movements.size() - 1; i++) result.rest.values.add(rest.seconds(i));
+            result.rest.values.add(rest.common);
+            for (int i = 0; i < source.movements.size() - 1; i++) {
+                result.rest.values.add(source.rest.seconds(i));
+            }
+            result.rest.uniform = rest.uniform
+                    && result.rest.values.stream().allMatch(seconds -> seconds == rest.common);
+            result.movements.addAll(source.copy().movements);
+            return result;
         }
 
         int totalSets() {
@@ -157,6 +266,7 @@ final class Training {
         JSONObject json() {
             JSONObject data = new JSONObject();
             put(data, "name", name);
+            if (!sourcePreset.isEmpty()) put(data, "sourcePreset", sourcePreset);
             put(data, "rest", rest.json());
             JSONArray array = new JSONArray();
             for (Movement movement : movements) array.put(movement.json());
@@ -174,6 +284,7 @@ final class Training {
 
         static Plan read(JSONObject data) throws JSONException {
             Plan plan = new Plan(Training.name(data, "name"));
+            plan.sourcePreset = optionalText(data, "sourcePreset", 80);
             JSONArray array = data.getJSONArray("movements");
             if (array.length() > MAX_MOVEMENTS) throw new JSONException("movements");
             for (int i = 0; i < array.length(); i++) {
@@ -190,6 +301,8 @@ final class Training {
         final double weight;
         final int reps;
         final long completed;
+        Double rpe;
+        Integer rir;
         int plannedRest;
         long actualRest;
         String restResult = "none";
@@ -205,6 +318,8 @@ final class Training {
             put(data, "weightKg", weight);
             put(data, "reps", reps);
             put(data, "completed", completed);
+            if (rpe != null) put(data, "rpe", rpe);
+            if (rir != null) put(data, "rir", rir);
             put(data, "plannedRestSeconds", plannedRest);
             put(data, "actualRestMillis", actualRest);
             put(data, "restResult", restResult);
@@ -214,6 +329,11 @@ final class Training {
         static SetEntry read(JSONObject data) throws JSONException {
             SetEntry entry = new SetEntry(weight(data), bounded(data, "reps", 1, 999),
                     data.getLong("completed"));
+            if (data.has("rpe")) {
+                entry.rpe = data.getDouble("rpe");
+                if (!Double.isFinite(entry.rpe) || entry.rpe < 1 || entry.rpe > 10) throw new JSONException("rpe");
+            }
+            if (data.has("rir")) entry.rir = bounded(data, "rir", 0, 30);
             entry.plannedRest = bounded(data, "plannedRestSeconds", 0, MAX_REST);
             entry.actualRest = data.getLong("actualRestMillis");
             entry.restResult = data.getString("restResult");
@@ -298,6 +418,7 @@ final class Training {
         final long started;
         final ArrayList<SetEntry> entries = new ArrayList<>();
         long ended;
+        String note = "";
         Rest rest;
 
         Workout(Plan plan, long started) {
@@ -319,9 +440,16 @@ final class Training {
         }
 
         void complete(double weight, int reps, long elapsed, long wall, int boot) {
+            complete(weight, reps, null, null, elapsed, wall, boot);
+        }
+
+        void complete(double weight, int reps, Double rpe, Integer rir, long elapsed, long wall, int boot) {
             Position current = position(entries.size());
             if (rest != null || current == null || ended != 0) return;
-            entries.add(new SetEntry(weight, reps, wall));
+            SetEntry entry = new SetEntry(weight, reps, wall);
+            entry.rpe = rpe;
+            entry.rir = rir;
+            entries.add(entry);
             Position next = position(entries.size());
             if (next == null) return;
             boolean between = current.movement() != next.movement();
@@ -333,6 +461,24 @@ final class Training {
                 rest.start(duration * 1000L, elapsed, wall, boot);
                 last().restResult = "running";
             }
+        }
+
+        Plan repeatPlan() {
+            Plan repeated = plan.copy();
+            int current = -1;
+            for (int i = 0; i < entries.size(); i++) {
+                Position position = position(i);
+                Movement movement = repeated.movements.get(position.movement());
+                if (current != position.movement() && movement.targets.isEmpty()) {
+                    for (int set = 0; set < movement.sets; set++) {
+                        movement.targets.add(new Target(movement.weight, movement.reps));
+                    }
+                }
+                current = position.movement();
+                SetEntry entry = entries.get(i);
+                movement.targets.set(position.set(), new Target(entry.weight, entry.reps));
+            }
+            return repeated;
         }
 
         void endRest(long remaining, boolean skipped) {
@@ -354,6 +500,7 @@ final class Training {
             put(data, "plan", plan.json());
             put(data, "started", started);
             put(data, "ended", ended);
+            if (!note.isEmpty()) put(data, "note", note);
             JSONArray sets = new JSONArray();
             for (SetEntry entry : entries) sets.put(entry.json());
             put(data, "entries", sets);
@@ -365,6 +512,7 @@ final class Training {
             Workout workout = new Workout(Plan.read(data.getJSONObject("plan")),
                     data.getLong("started"));
             workout.ended = data.getLong("ended");
+            workout.note = optionalText(data, "note", 500);
             JSONArray sets = data.getJSONArray("entries");
             if (workout.started <= 0 || workout.plan.movements.isEmpty()
                     || sets.length() > workout.plan.totalSets()

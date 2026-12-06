@@ -1,12 +1,13 @@
 [CmdletBinding()]
 param(
     [string]$SdkRoot = $env:ANDROID_SDK_ROOT,
-    [string]$JdkRoot = $env:JAVA_HOME
+    [string]$JdkRoot = $env:JAVA_HOME,
+    [string]$SigningDirectory = (Join-Path $PSScriptRoot '.signing')
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $SdkRoot) { $SdkRoot = $env:ANDROID_HOME }
-if (-not $SdkRoot) { $SdkRoot = Join-Path $PSScriptRoot '..\.toolchain\sdk' }
+if (-not $SdkRoot) { $SdkRoot = Join-Path $PSScriptRoot '.toolchain\sdk' }
 $SdkRoot = (Resolve-Path -LiteralPath $SdkRoot).Path
 if (-not $JdkRoot) {
     $javaProperties = & java -XshowSettings:properties -version 2>&1
@@ -35,7 +36,7 @@ $workDir = Join-Path $buildDir ([guid]::NewGuid().ToString('N'))
 $generated = Join-Path $workDir 'generated'
 $classes = Join-Path $workDir 'classes'
 $dex = Join-Path $workDir 'dex'
-$signing = Join-Path $PSScriptRoot '..\.signing'
+$signing = $SigningDirectory
 $keystore = Join-Path $signing 'workout-local.p12'
 $passwordFile = Join-Path $signing 'password.txt'
 New-Item -ItemType Directory -Force -Path $generated,$classes,$dex,$signing | Out-Null

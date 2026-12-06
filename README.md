@@ -1,6 +1,6 @@
 # 健身计时 0.1.0
 
-把同目录的 `健身计时-0.1.0.apk` 传到手机，在手机上打开安装。首次开始训练时允许通知，可以接收间歇结束提醒。
+从 Releases 页面中 v0.1.0 的 `Fitness-Timer-0.1.0.apk` 下载到手机，在手机上打开安装。首次开始训练时允许通知，可以接收间歇结束提醒。
 
 ## 使用
 
@@ -19,9 +19,9 @@
 用 Android Studio 打开本目录可查看工程。Windows 可通过 `build-apk.ps1` 使用 Android SDK 平台 36、Build-Tools 36.0.0 和 JDK 17 或更高版本重建签名 APK。
 
 ```powershell
-.\build-apk.ps1 -SdkRoot '你的 Android SDK 路径' -JdkRoot '你的 JDK 路径'
+.\build-apk.ps1 -SdkRoot '你的 Android SDK 路径' -JdkRoot '你的 JDK 路径' -SigningDirectory '你的签名目录'
 ```
 
-当前包名为 `app.workouttimer`，`versionName` 为 `0.1.0`，`versionCode` 为 `1`。后续版本在同级新建版本目录。原地更新需沿用包名、父目录的 `.signing` 签名密钥，并递增 `versionCode`。签名目录需要单独私下备份。
+当前包名为 `app.workouttimer`，`versionName` 为 `0.1.0`，`versionCode` 为 `1`。后续版本在同级新建版本目录。原地更新需沿用包名、项目根目录的 `.signing` 签名密钥，并递增 `versionCode`。签名目录需要单独私下备份。
 
 安卓通常拒绝覆盖安装较低的 `versionCode`。手机回退时先导出 JSON，再卸载新版并安装旧版。导入前需确认旧版支持该备份的格式。

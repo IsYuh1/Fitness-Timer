@@ -22,6 +22,7 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 
 final class WorkoutStore {
@@ -114,8 +115,8 @@ final class WorkoutStore {
         change(() -> state.active.startCardio(SystemClock.elapsedRealtime(), System.currentTimeMillis(), bootCount));
     }
 
-    void complete(double weight, int reps, Double rpe, Integer rir) throws IOException {
-        change(() -> state.active.complete(weight, reps, rpe, rir, SystemClock.elapsedRealtime(),
+    void complete(double weight, int reps, Double rpe, Integer rir, boolean addSet) throws IOException {
+        change(() -> state.active.complete(weight, reps, rpe, rir, addSet, SystemClock.elapsedRealtime(),
                 System.currentTimeMillis(), bootCount));
     }
 
@@ -170,7 +171,6 @@ final class WorkoutStore {
         boolean vibrate = true;
         boolean sound;
         boolean keepScreenOn;
-        Training.WeightUnit weightUnit = Training.WeightUnit.KG;
         int defaultSetRest = 90;
         int defaultMovementRest = 120;
         String tone = "system";
@@ -181,7 +181,7 @@ final class WorkoutStore {
 
         JSONObject json() {
             JSONObject data = new JSONObject();
-            Training.put(data, "schemaVersion", 2);
+            Training.put(data, "schemaVersion", 3);
             Training.put(data, "draft", draft.json());
             if (active != null) Training.put(data, "active", active.json());
             JSONArray saved = new JSONArray();
@@ -193,7 +193,6 @@ final class WorkoutStore {
             Training.put(data, "vibrate", vibrate);
             Training.put(data, "sound", sound);
             Training.put(data, "keepScreenOn", keepScreenOn);
-            Training.put(data, "weightUnit", weightUnit.symbol);
             Training.put(data, "defaultSetRest", defaultSetRest);
             Training.put(data, "defaultMovementRest", defaultMovementRest);
             Training.put(data, "tone", tone);
@@ -203,35 +202,30 @@ final class WorkoutStore {
         static State read(String content) throws JSONException {
             JSONObject data = new JSONObject(content);
             int schema = data.getInt("schemaVersion");
-            if (schema != 1 && schema != 2) throw new JSONException("schemaVersion");
+            if (schema < 1 || schema > 3) throw new JSONException("schemaVersion");
             State state = new State();
-            state.draft = Training.Plan.read(data.getJSONObject("draft"));
+            Training.WeightUnit legacyUnit = data.has("weightUnit")
+                    ? Training.WeightUnit.read(data.getString("weightUnit")) : Training.WeightUnit.KG;
+            state.draft = Training.Plan.read(data.getJSONObject("draft"), legacyUnit);
             if (data.has("active")) {
-                state.active = Training.Workout.read(data.getJSONObject("active"));
+                state.active = Training.Workout.read(data.getJSONObject("active"), legacyUnit);
                 if (state.active.ended != 0) throw new JSONException("active");
             }
             JSONArray presets = data.getJSONArray("presets");
             for (int i = 0; i < presets.length(); i++) {
-                Training.Plan preset = Training.Plan.read(presets.getJSONObject(i));
+                Training.Plan preset = Training.Plan.read(presets.getJSONObject(i), legacyUnit);
                 if (preset.movements.isEmpty()) throw new JSONException("presets");
                 state.presets.add(preset);
             }
             JSONArray history = data.getJSONArray("history");
             for (int i = 0; i < history.length(); i++) {
-                Training.Workout workout = Training.Workout.read(history.getJSONObject(i));
+                Training.Workout workout = Training.Workout.read(history.getJSONObject(i), legacyUnit);
                 if (workout.ended == 0) throw new JSONException("history");
                 state.history.add(workout);
             }
             state.vibrate = data.getBoolean("vibrate");
             state.sound = data.getBoolean("sound");
             state.keepScreenOn = data.getBoolean("keepScreenOn");
-            if (data.has("weightUnit")) {
-                state.weightUnit = switch (data.getString("weightUnit")) {
-                    case "kg" -> Training.WeightUnit.KG;
-                    case "lb" -> Training.WeightUnit.LB;
-                    default -> throw new JSONException("weightUnit");
-                };
-            }
             if (data.has("defaultSetRest")) {
                 state.defaultSetRest = Training.bounded(data, "defaultSetRest", 0, Training.MAX_REST);
             }
@@ -245,7 +239,12 @@ final class WorkoutStore {
                     default -> throw new JSONException("tone");
                 }
             }
+            state.sortHistory();
             return state;
+        }
+
+        void sortHistory() {
+            history.sort(Comparator.comparingLong((Training.Workout workout) -> workout.started).reversed());
         }
 
         List<Training.Workout> sessionsBetween(LocalDate from, LocalDate through, ZoneId zone) {

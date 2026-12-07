@@ -12,6 +12,7 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -21,6 +22,7 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -68,6 +70,7 @@ public final class MainActivity extends Activity {
     static final int TEXT = 0xfff0f6ef;
     static final int MUTED = 0xffb5c4b6;
     static final int ACCENT = 0xffcbfa72;
+    private static final int RECORDED_DAY = 0xff37572e;
 
     private static final int CSV = 110;
     private static final int BACKUP = 111;
@@ -799,8 +802,9 @@ public final class MainActivity extends Activity {
         }
 
         LinearLayout calendar = card(body, PANEL, 2);
-        calendar.setPadding(dp(4), dp(8), dp(4), dp(8));
+        calendar.setPadding(dp(4), dp(6), dp(4), dp(6));
         LinearLayout controls = row();
+        controls.setBaselineAligned(false);
         Button previous = button("‹", false, () -> selectHistoryDay(historyDay.minusMonths(1)));
         previous.setContentDescription("上个月");
         controls.addView(previous, new LinearLayout.LayoutParams(dp(48), -2));
@@ -808,6 +812,8 @@ public final class MainActivity extends Activity {
                 (view, year, monthIndex, day) -> selectHistoryDay(LocalDate.of(year, monthIndex + 1, day)),
                 historyDay.getYear(), historyDay.getMonthValue() - 1, historyDay.getDayOfMonth()).show());
         title.setContentDescription(month.format(MONTH) + "，跳转日期");
+        title.setMaxLines(1);
+        title.setAutoSizeTextTypeUniformWithConfiguration(9, 14, 1, TypedValue.COMPLEX_UNIT_SP);
         controls.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         Button next = button("›", false, () -> selectHistoryDay(historyDay.plusMonths(1)));
         next.setContentDescription("下个月");
@@ -815,38 +821,50 @@ public final class MainActivity extends Activity {
         place(calendar, controls, 0);
 
         LinearLayout weekdays = row();
+        weekdays.setBaselineAligned(false);
         for (String caption : new String[]{"一", "二", "三", "四", "五", "六", "日"}) {
             TextView day = text(caption, 12, MUTED, false);
             day.setGravity(Gravity.CENTER);
-            weekdays.addView(day, new LinearLayout.LayoutParams(0, dp(30), 1));
+            weekdays.addView(day, new LinearLayout.LayoutParams(0, dp(28), 1));
         }
         place(calendar, weekdays, 6);
 
         int offset = first.getDayOfWeek().getValue() - 1;
         int cells = ((offset + month.lengthOfMonth() + 6) / 7) * 7;
-        LinearLayout week = null;
-        for (int i = 0; i < cells; i++) {
-            if (i % 7 == 0) {
-                week = row();
-                place(calendar, week, 0);
+        for (int start = 0; start < cells; start += 7) {
+            LinearLayout week = row();
+            week.setBaselineAligned(false);
+            for (int column = 0; column < 7; column++) {
+                int dayOfMonth = start + column - offset + 1;
+                View cell;
+                if (dayOfMonth >= 1 && dayOfMonth <= month.lengthOfMonth()) {
+                    LocalDate day = month.atDay(dayOfMonth);
+                    cell = calendarDay(day, counts.getOrDefault(day, 0));
+                } else {
+                    cell = new View(this);
+                }
+                week.addView(cell, new LinearLayout.LayoutParams(0, dp(48), 1));
             }
-            int dayOfMonth = i - offset + 1;
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
-            if (dayOfMonth < 1 || dayOfMonth > month.lengthOfMonth()) {
-                week.addView(new View(this), params);
-                continue;
-            }
-            LocalDate day = month.atDay(dayOfMonth);
-            int count = counts.getOrDefault(day, 0);
-            boolean selected = day.equals(historyDay);
-            Button cell = button(dayOfMonth + "\n" + (count > 0 ? "•" : ""), selected, () -> selectHistoryDay(day));
-            if (!selected) cell.setBackground(touch(Color.TRANSPARENT, 10));
-            cell.setTextSize(13);
-            cell.setPadding(0, 0, 0, 0);
-            cell.setSelected(selected);
-            cell.setContentDescription(day.format(DAY) + "，" + count + " 次训练");
-            week.addView(cell, params);
+            place(calendar, week, 0);
         }
+    }
+
+    private Button calendarDay(LocalDate day, int count) {
+        boolean selected = day.equals(historyDay);
+        boolean recorded = count > 0;
+        Button cell = button(Integer.toString(day.getDayOfMonth()), false, () -> selectHistoryDay(day));
+        GradientDrawable tile = background(recorded ? RECORDED_DAY : Color.TRANSPARENT, 10);
+        if (selected) tile.setStroke(dp(2), TEXT);
+        cell.setBackground(new RippleDrawable(ColorStateList.valueOf(0x25ffffff),
+                new InsetDrawable(tile, dp(2)), new InsetDrawable(background(Color.WHITE, 10), dp(2))));
+        cell.setPadding(dp(1), 0, dp(1), 0);
+        cell.setGravity(Gravity.CENTER);
+        cell.setMaxLines(1);
+        cell.setAutoSizeTextTypeUniformWithConfiguration(9, 14, 1, TypedValue.COMPLEX_UNIT_SP);
+        cell.setTextColor(recorded ? ACCENT : TEXT);
+        cell.setSelected(selected);
+        cell.setContentDescription(day.format(DAY) + "，" + count + " 次训练");
+        return cell;
     }
 
     private void selectHistoryDay(LocalDate day) {
@@ -1396,7 +1414,7 @@ public final class MainActivity extends Activity {
         place(form, text("数据", 17, TEXT, true), 14);
         Button data = button("导出与恢复", false, () -> {});
         place(form, data, 8);
-        place(form, button("关于与隐私", false, () -> new AlertDialog.Builder(this).setTitle("健身计时 0.4.0")
+        place(form, button("关于与隐私", false, () -> new AlertDialog.Builder(this).setTitle("健身计时 0.4.1")
                 .setMessage("训练记录保存在本机。通知显示计时信息，导出的备份和表格可能包含个人训练备注。")
                 .setPositiveButton("关闭", null).show()), 8);
         java.util.function.BooleanSupplier saveSettings = () -> change(() -> {
